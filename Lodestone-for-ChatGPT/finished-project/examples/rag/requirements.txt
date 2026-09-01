@@ -1,0 +1,3 @@
+-e ../../clients/python
+anthropic>=2.25
+httpx>=0.27

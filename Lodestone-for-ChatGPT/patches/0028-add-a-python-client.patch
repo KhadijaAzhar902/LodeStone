@@ -1,0 +1,649 @@
+Subject: [PATCH 0028/0040] Add a Python client
+
+Date: 4 November
+
+Typed client on httpx: collections, batched upserts, search, keyword and hybrid search,
+and helpers for building filters. Server errors raise LodestoneError with status and code.
+Unit tests use a mock transport; the live test runs when LODESTONE_TEST_URL is set.
+
+---
+ .gitignore                                      |   7 +
+ clients/python/README.md                        |  26 +++
+ clients/python/pyproject.toml                   |  26 +++
+ clients/python/src/lodestone_client/__init__.py |   8 +
+ clients/python/src/lodestone_client/client.py   | 201 ++++++++++++++++++++++++
+ clients/python/src/lodestone_client/filters.py  |  59 +++++++
+ clients/python/src/lodestone_client/py.typed    |   0
+ clients/python/src/lodestone_client/types.py    |  72 +++++++++
+ clients/python/tests/__init__.py                |   0
+ clients/python/tests/test_client.py             | 125 +++++++++++++++
+ clients/python/tests/test_live.py               |  40 +++++
+ 11 files changed, 564 insertions(+)
+
+diff --git a/.gitignore b/.gitignore
+index 55d417a..2a314af 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -1,4 +1,11 @@
+ /target
+ /data/
++# Python client
++.venv/
++__pycache__/
++*.pyc
++.pytest_cache/
++.mypy_cache/
++.ruff_cache/
+ # Benchmark datasets
+ /datasets/
+diff --git a/clients/python/README.md b/clients/python/README.md
+new file mode 100644
+index 0000000..c497898
+--- /dev/null
++++ b/clients/python/README.md
+@@ -0,0 +1,26 @@
++# lodestone-client
++
++Python client for [Lodestone](../../README.md).
++
++```python
++from lodestone_client import Lodestone, Point
++from lodestone_client import filters as f
++
++db = Lodestone("http://localhost:7700")  # api_key="..." if the server has one
++db.create_collection("docs", dim=384, metric="cosine", text_field="text")
++db.upsert("docs", [Point(1, embedding, {"text": "Lodestone stores vectors", "lang": "en"})])
++
++hits = db.search("docs", query_embedding, k=5, filter=f.where(f.match("lang", "en")))
++hits = db.hybrid_search("docs", query_embedding, "stores vectors", k=5)
++```
++
++`upsert` sends points in batches (1000 by default). Errors from the server raise
++`LodestoneError` with `status`, `code` and `message`.
++
++## Development
++
++```sh
++uv venv --python 3.13 && uv pip install -e ".[dev]"
++.venv/bin/pytest            # unit tests; set LODESTONE_TEST_URL to also run against a server
++.venv/bin/ruff check . && .venv/bin/ruff format --check . && .venv/bin/mypy
++```
+diff --git a/clients/python/pyproject.toml b/clients/python/pyproject.toml
+new file mode 100644
+index 0000000..d32c4fb
+--- /dev/null
++++ b/clients/python/pyproject.toml
+@@ -0,0 +1,26 @@
++[build-system]
++requires = ["hatchling>=1.25"]
++build-backend = "hatchling.build"
++
++[project]
++name = "lodestone-client"
++version = "0.1.0.dev0"
++description = "Python client for the Lodestone vector search engine"
++readme = "README.md"
++license = "MIT"
++requires-python = ">=3.10"
++dependencies = ["httpx>=0.27"]
++
++[project.optional-dependencies]
++dev = ["pytest>=8", "ruff>=0.8", "mypy>=1.13"]
++
++[tool.ruff]
++line-length = 110
++target-version = "py310"
++
++[tool.ruff.lint]
++select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
++
++[tool.mypy]
++strict = true
++files = ["src", "tests"]
+diff --git a/clients/python/src/lodestone_client/__init__.py b/clients/python/src/lodestone_client/__init__.py
+new file mode 100644
+index 0000000..7a71dde
+--- /dev/null
++++ b/clients/python/src/lodestone_client/__init__.py
+@@ -0,0 +1,8 @@
++"""Python client for the Lodestone vector search engine."""
++
++from lodestone_client import filters
++from lodestone_client.client import Lodestone
++from lodestone_client.types import CollectionInfo, Hit, LodestoneError, Point
++
++__all__ = ["CollectionInfo", "Hit", "Lodestone", "LodestoneError", "Point", "filters"]
++__version__ = "0.1.0.dev0"
+diff --git a/clients/python/src/lodestone_client/client.py b/clients/python/src/lodestone_client/client.py
+new file mode 100644
+index 0000000..dd63815
+--- /dev/null
++++ b/clients/python/src/lodestone_client/client.py
+@@ -0,0 +1,201 @@
++"""Client for the Lodestone REST API."""
++
++from __future__ import annotations
++
++from collections.abc import Iterable, Sequence
++from typing import Any
++
++import httpx
++
++from lodestone_client.types import JSON, CollectionInfo, Hit, LodestoneError, Point
++
++MAX_BATCH = 10_000
++PointLike = Point | JSON
++
++
++def _point_json(p: PointLike) -> JSON:
++    return p.to_json() if isinstance(p, Point) else dict(p)
++
++
++def _batches(points: Iterable[PointLike], size: int) -> Iterable[list[JSON]]:
++    if not 1 <= size <= MAX_BATCH:
++        raise ValueError(f"batch_size must be between 1 and {MAX_BATCH}")
++    batch: list[JSON] = []
++    for p in points:
++        batch.append(_point_json(p))
++        if len(batch) == size:
++            yield batch
++            batch = []
++    if batch:
++        yield batch
++
++
++def _check(resp: httpx.Response) -> Any:
++    if resp.is_success:
++        return resp.json()
++    try:
++        err = resp.json()["error"]
++        raise LodestoneError(resp.status_code, err["code"], err["message"])
++    except (ValueError, KeyError, TypeError):
++        raise LodestoneError(resp.status_code, "http_error", resp.text) from None
++
++
++def _collection_body(
++    dim: int, metric: str, text_field: str | None, m: int | None, ef_construction: int | None
++) -> JSON:
++    body: JSON = {"dim": dim, "metric": metric}
++    if text_field:
++        body["text_field"] = text_field
++    hnsw = {k: v for k, v in (("m", m), ("ef_construction", ef_construction)) if v is not None}
++    if hnsw:
++        body["hnsw"] = hnsw
++    return body
++
++
++def _search_body(
++    vector: Sequence[float] | None,
++    query: str | None,
++    k: int,
++    filter: JSON | None,
++    ef: int | None,
++    with_payload: bool,
++    with_vector: bool = False,
++    exact: bool = False,
++) -> JSON:
++    body: JSON = {"k": k, "with_payload": with_payload}
++    if vector is not None:
++        body["vector"] = list(vector)
++    if query is not None:
++        body["query"] = query
++    if filter:
++        body["filter"] = filter
++    if ef is not None:
++        body["ef"] = ef
++    if with_vector:
++        body["with_vector"] = True
++    if exact:
++        body["exact"] = True
++    return body
++
++
++def _hits(data: JSON) -> list[Hit]:
++    return [Hit.from_json(h) for h in data["hits"]]
++
++
++def _headers(api_key: str | None) -> dict[str, str]:
++    return {"Authorization": f"Bearer {api_key}"} if api_key else {}
++
++
++class Lodestone:
++    """Client for one Lodestone node or router.
++
++    >>> db = Lodestone("http://localhost:7700")
++    >>> db.create_collection("docs", dim=384, metric="cosine", text_field="text")
++    >>> db.upsert("docs", [Point(1, embedding, {"text": "hello"})])
++    >>> db.search("docs", query_embedding, k=5)
++    """
++
++    def __init__(
++        self,
++        url: str = "http://localhost:7700",
++        *,
++        api_key: str | None = None,
++        timeout: float = 30.0,
++        transport: httpx.BaseTransport | None = None,
++    ) -> None:
++        self._http = httpx.Client(
++            base_url=url.rstrip("/"), headers=_headers(api_key), timeout=timeout, transport=transport
++        )
++
++    def close(self) -> None:
++        self._http.close()
++
++    def __enter__(self) -> Lodestone:
++        return self
++
++    def __exit__(self, *exc: object) -> None:
++        self.close()
++
++    def _call(self, method: str, path: str, body: JSON | None = None) -> Any:
++        return _check(self._http.request(method, path, json=body))
++
++    def create_collection(
++        self,
++        name: str,
++        *,
++        dim: int,
++        metric: str = "cosine",
++        text_field: str | None = None,
++        m: int | None = None,
++        ef_construction: int | None = None,
++    ) -> None:
++        body = _collection_body(dim, metric, text_field, m, ef_construction)
++        self._call("PUT", f"/v1/collections/{name}", body)
++
++    def list_collections(self) -> list[JSON]:
++        return list(self._call("GET", "/v1/collections")["collections"])
++
++    def collection(self, name: str) -> CollectionInfo:
++        return CollectionInfo.from_json(self._call("GET", f"/v1/collections/{name}"))
++
++    def drop_collection(self, name: str) -> None:
++        self._call("DELETE", f"/v1/collections/{name}")
++
++    def upsert(self, name: str, points: Iterable[PointLike], *, batch_size: int = 1000) -> int:
++        """Inserts or replaces points, in batches. Returns how many were written."""
++        total = 0
++        for batch in _batches(points, batch_size):
++            total += self._call("PUT", f"/v1/collections/{name}/points", {"points": batch})["upserted"]
++        return total
++
++    def delete(self, name: str, ids: Iterable[int]) -> int:
++        return int(self._call("POST", f"/v1/collections/{name}/points/delete", {"ids": list(ids)})["deleted"])
++
++    def get(self, name: str, id: int) -> Point | None:
++        try:
++            return Point.from_json(self._call("GET", f"/v1/collections/{name}/points/{id}"))
++        except LodestoneError as e:
++            if e.status == 404 and e.code == "not_found":
++                return None
++            raise
++
++    def search(
++        self,
++        name: str,
++        vector: Sequence[float],
++        *,
++        k: int = 10,
++        filter: JSON | None = None,
++        ef: int | None = None,
++        with_payload: bool = True,
++        with_vector: bool = False,
++        exact: bool = False,
++    ) -> list[Hit]:
++        body = _search_body(vector, None, k, filter, ef, with_payload, with_vector, exact)
++        return _hits(self._call("POST", f"/v1/collections/{name}/search", body))
++
++    def text_search(
++        self, name: str, query: str, *, k: int = 10, filter: JSON | None = None, with_payload: bool = True
++    ) -> list[Hit]:
++        body = _search_body(None, query, k, filter, None, with_payload)
++        return _hits(self._call("POST", f"/v1/collections/{name}/search/text", body))
++
++    def hybrid_search(
++        self,
++        name: str,
++        vector: Sequence[float],
++        query: str,
++        *,
++        k: int = 10,
++        filter: JSON | None = None,
++        ef: int | None = None,
++        with_payload: bool = True,
++    ) -> list[Hit]:
++        body = _search_body(vector, query, k, filter, ef, with_payload)
++        return _hits(self._call("POST", f"/v1/collections/{name}/search/hybrid", body))
++
++    def snapshot(self, name: str) -> None:
++        self._call("POST", f"/v1/collections/{name}/snapshot", {})
++
++    def optimize(self, name: str) -> None:
++        self._call("POST", f"/v1/collections/{name}/optimize", {})
+diff --git a/clients/python/src/lodestone_client/filters.py b/clients/python/src/lodestone_client/filters.py
+new file mode 100644
+index 0000000..21028fa
+--- /dev/null
++++ b/clients/python/src/lodestone_client/filters.py
+@@ -0,0 +1,59 @@
++"""Helpers that build filter JSON.
++
++from lodestone_client import filters as f
++f.where(f.match("lang", "en"), f.range("year", gte=2020), must_not=[f.any_of("tag", ["draft"])])
++"""
++
++from __future__ import annotations
++
++from collections.abc import Iterable, Sequence
++from typing import Any
++
++Condition = dict[str, Any]
++Scalar = str | int | float | bool
++
++
++def match(key: str, value: Scalar) -> Condition:
++    return {"key": key, "match": value}
++
++
++def any_of(key: str, values: Sequence[Scalar]) -> Condition:
++    return {"key": key, "any": list(values)}
++
++
++def range(
++    key: str,
++    *,
++    gt: float | None = None,
++    gte: float | None = None,
++    lt: float | None = None,
++    lte: float | None = None,
++) -> Condition:
++    bounds = {name: v for name, v in (("gt", gt), ("gte", gte), ("lt", lt), ("lte", lte)) if v is not None}
++    if not bounds:
++        raise ValueError("range needs at least one bound")
++    return {"key": key, "range": bounds}
++
++
++def exists(key: str, present: bool = True) -> Condition:
++    return {"key": key, "exists": present}
++
++
++def has_id(ids: Iterable[int]) -> Condition:
++    return {"has_id": list(ids)}
++
++
++def where(
++    *must: Condition,
++    should: Sequence[Condition] = (),
++    must_not: Sequence[Condition] = (),
++) -> Condition:
++    """A filter: every `must` condition, none of `must_not`, and one of `should` if given."""
++    out: Condition = {}
++    if must:
++        out["must"] = list(must)
++    if should:
++        out["should"] = list(should)
++    if must_not:
++        out["must_not"] = list(must_not)
++    return out
+diff --git a/clients/python/src/lodestone_client/py.typed b/clients/python/src/lodestone_client/py.typed
+new file mode 100644
+index 0000000..e69de29
+diff --git a/clients/python/src/lodestone_client/types.py b/clients/python/src/lodestone_client/types.py
+new file mode 100644
+index 0000000..aa9568e
+--- /dev/null
++++ b/clients/python/src/lodestone_client/types.py
+@@ -0,0 +1,72 @@
++from __future__ import annotations
++
++from collections.abc import Sequence
++from dataclasses import dataclass, field
++from typing import Any
++
++JSON = dict[str, Any]
++
++
++class LodestoneError(Exception):
++    """An error answered by the server, with its HTTP status and error code."""
++
++    def __init__(self, status: int, code: str, message: str) -> None:
++        super().__init__(f"{status} {code}: {message}")
++        self.status = status
++        self.code = code
++        self.message = message
++
++
++@dataclass
++class Point:
++    id: int
++    vector: Sequence[float]
++    payload: JSON | None = None
++
++    def to_json(self) -> JSON:
++        body: JSON = {"id": self.id, "vector": list(self.vector)}
++        if self.payload is not None:
++            body["payload"] = self.payload
++        return body
++
++    @classmethod
++    def from_json(cls, data: JSON) -> Point:
++        return cls(id=data["id"], vector=data["vector"], payload=data.get("payload"))
++
++
++@dataclass
++class Hit:
++    id: int
++    score: float
++    payload: JSON | None = None
++    vector: list[float] | None = None
++
++    @classmethod
++    def from_json(cls, data: JSON) -> Hit:
++        return cls(id=data["id"], score=data["score"], payload=data.get("payload"), vector=data.get("vector"))
++
++
++@dataclass
++class CollectionInfo:
++    name: str
++    points: int
++    deleted: int
++    dim: int
++    metric: str
++    text_field: str | None
++    seq: int | None = None
++    raw: JSON = field(default_factory=dict, repr=False)
++
++    @classmethod
++    def from_json(cls, data: JSON) -> CollectionInfo:
++        config = data["config"]
++        return cls(
++            name=data["name"],
++            points=data["points"],
++            deleted=data.get("deleted", 0),
++            dim=config["dim"],
++            metric=config["metric"],
++            text_field=config.get("text_field"),
++            seq=data.get("seq"),
++            raw=data,
++        )
+diff --git a/clients/python/tests/__init__.py b/clients/python/tests/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/clients/python/tests/test_client.py b/clients/python/tests/test_client.py
+new file mode 100644
+index 0000000..56fb5cd
+--- /dev/null
++++ b/clients/python/tests/test_client.py
+@@ -0,0 +1,125 @@
++"""Unit tests against a fake transport: request shapes, batching and error handling."""
++
++from __future__ import annotations
++
++import json
++from typing import Any
++
++import httpx
++import pytest
++
++from lodestone_client import Lodestone, LodestoneError, Point
++from lodestone_client import filters as f
++
++
++class Recorder:
++    """A fake server that records requests and answers from a table."""
++
++    def __init__(self, answers: dict[tuple[str, str], Any]) -> None:
++        self.answers = answers
++        self.requests: list[tuple[str, str, Any]] = []
++
++    def __call__(self, request: httpx.Request) -> httpx.Response:
++        body = json.loads(request.content) if request.content else None
++        self.requests.append((request.method, request.url.path, body))
++        answer = self.answers.get((request.method, request.url.path))
++        if answer is None:
++            return httpx.Response(404, json={"error": {"code": "not_found", "message": "no such thing"}})
++        status, data = answer if isinstance(answer, tuple) else (200, answer)
++        return httpx.Response(status, json=data)
++
++
++def client(rec: Recorder, **kw: Any) -> Lodestone:
++    return Lodestone("http://test/", transport=httpx.MockTransport(rec), **kw)
++
++
++def test_create_collection_body() -> None:
++    rec = Recorder({("PUT", "/v1/collections/docs"): (201, {"name": "docs"})})
++    client(rec).create_collection("docs", dim=384, metric="cosine", text_field="text", m=32)
++    body = {"dim": 384, "metric": "cosine", "text_field": "text", "hnsw": {"m": 32}}
++    assert rec.requests == [("PUT", "/v1/collections/docs", body)]
++
++
++def test_upsert_batches_points_and_dicts() -> None:
++    rec = Recorder({("PUT", "/v1/collections/docs/points"): {"upserted": 2, "seq": 1}})
++    points: list[Point | dict[str, Any]] = [
++        Point(1, [0.1, 0.2], {"t": "a"}),
++        {"id": 2, "vector": [0.3, 0.4]},
++        Point(3, (0.5, 0.6)),
++    ]
++    assert client(rec).upsert("docs", points, batch_size=2) == 4
++    bodies = [b for _, _, b in rec.requests]
++    assert bodies == [
++        {"points": [{"id": 1, "vector": [0.1, 0.2], "payload": {"t": "a"}}, {"id": 2, "vector": [0.3, 0.4]}]},
++        {"points": [{"id": 3, "vector": [0.5, 0.6]}]},
++    ]
++    with pytest.raises(ValueError):
++        client(rec).upsert("docs", points, batch_size=0)
++
++
++def test_search_builds_requests_and_parses_hits() -> None:
++    hits = {"hits": [{"id": 7, "score": 0.9, "payload": {"lang": "en"}}], "took_ms": 0.4}
++    rec = Recorder(
++        {
++            ("POST", "/v1/collections/docs/search"): hits,
++            ("POST", "/v1/collections/docs/search/text"): hits,
++            ("POST", "/v1/collections/docs/search/hybrid"): hits,
++        }
++    )
++    db = client(rec)
++    flt = f.where(f.match("lang", "en"), must_not=[f.any_of("tag", ["draft"])])
++    result = db.search("docs", [1.0, 0.0], k=3, filter=flt, ef=64)
++    assert result[0].id == 7 and result[0].payload == {"lang": "en"}
++    db.text_search("docs", "rust", k=2)
++    db.hybrid_search("docs", [1.0, 0.0], "rust")
++    assert rec.requests[0][2] == {
++        "k": 3,
++        "with_payload": True,
++        "vector": [1.0, 0.0],
++        "filter": {"must": [{"key": "lang", "match": "en"}], "must_not": [{"key": "tag", "any": ["draft"]}]},
++        "ef": 64,
++    }
++    assert rec.requests[1][2] == {"k": 2, "with_payload": True, "query": "rust"}
++    assert rec.requests[2][2]["query"] == "rust" and rec.requests[2][2]["vector"] == [1.0, 0.0]
++
++
++def test_errors_carry_status_and_code() -> None:
++    error = {"error": {"code": "invalid_filter", "message": "bad"}}
++    rec = Recorder({("POST", "/v1/collections/docs/search"): (400, error)})
++    with pytest.raises(LodestoneError) as e:
++        client(rec).search("docs", [1.0])
++    assert (e.value.status, e.value.code, e.value.message) == (400, "invalid_filter", "bad")
++
++
++def test_get_returns_none_for_missing_points_only() -> None:
++    rec = Recorder({("GET", "/v1/collections/docs/points/1"): {"id": 1, "vector": [1.0], "payload": None}})
++    db = client(rec)
++    point = db.get("docs", 1)
++    assert point is not None and point.vector == [1.0]
++    assert db.get("docs", 2) is None
++    rec.answers[("GET", "/v1/collections/docs/points/3")] = (
++        404,
++        {"error": {"code": "collection_not_found", "message": "x"}},
++    )
++    with pytest.raises(LodestoneError):
++        db.get("docs", 3)
++
++
++def test_api_key_header() -> None:
++    seen: list[str | None] = []
++
++    def handler(request: httpx.Request) -> httpx.Response:
++        seen.append(request.headers.get("authorization"))
++        return httpx.Response(200, json={"collections": []})
++
++    Lodestone("http://test", api_key="k1", transport=httpx.MockTransport(handler)).list_collections()
++    assert seen == ["Bearer k1"]
++
++
++def test_filter_helpers() -> None:
++    assert f.range("year", gte=2020, lt=2025) == {"key": "year", "range": {"gte": 2020, "lt": 2025}}
++    assert f.has_id([1, 2]) == {"has_id": [1, 2]}
++    assert f.exists("a", False) == {"key": "a", "exists": False}
++    assert f.where(should=[f.match("a", 1)]) == {"should": [{"key": "a", "match": 1}]}
++    with pytest.raises(ValueError):
++        f.range("year")
+diff --git a/clients/python/tests/test_live.py b/clients/python/tests/test_live.py
+new file mode 100644
+index 0000000..37dd792
+--- /dev/null
++++ b/clients/python/tests/test_live.py
+@@ -0,0 +1,40 @@
++"""End-to-end test against a running server. Set LODESTONE_TEST_URL to run it."""
++
++from __future__ import annotations
++
++import math
++import os
++import uuid
++
++import pytest
++
++from lodestone_client import Lodestone, Point
++from lodestone_client import filters as f
++
++URL = os.environ.get("LODESTONE_TEST_URL")
++pytestmark = pytest.mark.skipif(not URL, reason="LODESTONE_TEST_URL is not set")
++
++
++def test_round_trip() -> None:
++    assert URL is not None
++    name = f"py-{uuid.uuid4().hex[:8]}"
++    with Lodestone(URL) as db:
++        db.create_collection(name, dim=2, metric="cosine", text_field="text")
++        try:
++            points = [
++                Point(i, [math.cos(i / 10), math.sin(i / 10)], {"text": f"note {i}", "even": i % 2 == 0})
++                for i in range(200)
++            ]
++            assert db.upsert(name, points, batch_size=64) == 200
++            hits = db.search(name, [math.cos(0.5), math.sin(0.5)], k=3)
++            assert hits[0].id == 5
++            even = db.search(name, [math.cos(0.5), math.sin(0.5)], k=3, filter=f.where(f.match("even", True)))
++            assert all(h.payload and h.payload["even"] for h in even)
++            assert db.text_search(name, "note 42", k=1)[0].id == 42
++            assert db.hybrid_search(name, [math.cos(4.2), math.sin(4.2)], "note 42", k=1)[0].id == 42
++            assert db.delete(name, [5, 6]) == 2
++            assert db.get(name, 5) is None
++            info = db.collection(name)
++            assert (info.points, info.dim, info.metric, info.text_field) == (198, 2, "cosine", "text")
++        finally:
++            db.drop_collection(name)

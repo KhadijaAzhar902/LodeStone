@@ -1,0 +1,171 @@
+Subject: [PATCH 0020/0040] Let a follower read the log and snapshots of a collection
+
+Date: 15 October
+
+frames_after returns raw log frames after a sequence number, or Compacted when a snapshot
+already replaced them. apply_frames writes the same frames to the follower's own log and
+applies them, skipping records it has and refusing gaps. install_snapshot starts over from
+the leader's snapshot.
+
+---
+ crates/lodestone-core/src/engine.rs  | 106 +++++++++++++++++++++++++++++++++++
+ crates/lodestone-core/src/error.rs   |   2 +
+ crates/lodestone-server/src/error.rs |   1 +
+ 3 files changed, 109 insertions(+)
+
+diff --git a/crates/lodestone-core/src/engine.rs b/crates/lodestone-core/src/engine.rs
+index 85ae7fe..0f089af 100644
+--- a/crates/lodestone-core/src/engine.rs
++++ b/crates/lodestone-core/src/engine.rs
+@@ -279,6 +279,72 @@ impl Durable {
+         self.snapshot_locked()?;
+         Ok(info)
+     }
++
++    /// Raw log frames after `after`, for a follower. Fails with [`Error::Compacted`] when the
++    /// follower is so far behind that a snapshot already replaced those records.
++    pub fn frames_after(&self, after: u64, max_bytes: usize) -> Result<(Vec<u8>, u64)> {
++        let st = self.read();
++        if after < st.snapshot_seq {
++            return Err(Error::Compacted { first: st.snapshot_seq + 1 });
++        }
++        Ok((st.wal.frames_after(after, max_bytes)?, st.seq))
++    }
++
++    /// The current state as snapshot bytes, for a follower that must start over.
++    pub fn snapshot_bytes(&self) -> Result<Vec<u8>> {
++        let st = self.read();
++        let mut buf = Vec::new();
++        st.coll.write_snapshot(&mut buf, st.seq)?;
++        Ok(buf)
++    }
++
++    /// Applies frames from the leader. Records already applied are skipped; a gap is an error.
++    pub fn apply_frames(&self, frames: &[u8]) -> Result<u64> {
++        let (records, _, torn) = wal::decode_frames(frames);
++        if torn {
++            return Err(Error::Invalid("incomplete or corrupt log frames from the leader".into()));
++        }
++        let mut st = self.write();
++        let mut pos = 0;
++        for (rec, start) in &records {
++            let end = records.iter().map(|(_, s)| *s).find(|s| s > start).unwrap_or(frames.len());
++            pos = end;
++            if rec.seq <= st.seq {
++                continue;
++            }
++            if rec.seq != st.seq + 1 {
++                return Err(Error::Invalid(format!(
++                    "expected sequence {}, leader sent {}",
++                    st.seq + 1,
++                    rec.seq
++                )));
++            }
++            if let Op::Upsert(points) = &rec.op {
++                st.coll.check(points)?;
++            }
++            self.log(&mut st, rec.seq, &frames[*start..end])?;
++            apply(&mut st.coll, &rec.op);
++            st.seq = rec.seq;
++        }
++        debug_assert!(records.is_empty() || pos == frames.len());
++        Ok(st.seq)
++    }
++
++    /// Replaces the whole collection with snapshot bytes from the leader.
++    pub fn install_snapshot(&self, bytes: &[u8]) -> Result<u64> {
++        let _guard = self.maintenance.lock().unwrap_or_else(|e| e.into_inner());
++        let config = self.config();
++        let (coll, seq) = Collection::read_snapshot(bytes, config)
++            .map_err(|e| Error::Invalid(format!("snapshot from the leader: {e}")))?;
++        let mut st = self.write();
++        write_atomic(&self.dir.join("snapshot.bin"), |w| w.write_all(bytes))?;
++        st.wal.compact(u64::MAX)?;
++        st.coll = coll;
++        st.seq = seq;
++        st.snapshot_seq = seq;
++        tracing::info!(collection = %self.name, seq, "installed snapshot from the leader");
++        Ok(seq)
++    }
+ }
+ 
+ fn apply(coll: &mut Collection, op: &Op) {
+@@ -450,6 +516,9 @@ mod tests {
+         assert_eq!(c.snapshot().unwrap(), 10);
+         assert_eq!(c.wal_bytes(), 0);
+         assert!(before > 0);
++        assert!(matches!(c.frames_after(5, 1 << 20), Err(Error::Compacted { first: 11 })));
++        c.upsert(pts(100..101)).unwrap();
++        assert_eq!(c.frames_after(10, 1 << 20).unwrap().1, 11);
+         e.sync_all().unwrap();
+     }
+ 
+@@ -472,6 +541,43 @@ mod tests {
+         assert_eq!(e.get("a").unwrap().info().info.points, 90);
+     }
+ 
++    #[test]
++    fn follower_catches_up_from_frames_and_snapshots() {
++        let dir = tempfile::tempdir().unwrap();
++        let leader = Engine::open(&dir.path().join("leader"), EngineOptions::default()).unwrap();
++        let follower = Engine::open(&dir.path().join("follower"), EngineOptions::default()).unwrap();
++        let l = leader.create("a", config()).unwrap();
++        let f = follower.create("a", config()).unwrap();
++        l.upsert(pts(0..20)).unwrap();
++        l.delete(vec![1]).unwrap();
++        let (frames, leader_seq) = l.frames_after(f.seq(), 1 << 20).unwrap();
++        assert_eq!(f.apply_frames(&frames).unwrap(), leader_seq);
++        assert_eq!(f.apply_frames(&frames).unwrap(), leader_seq, "applying twice is harmless");
++        assert_eq!(f.info().info, l.info().info);
++
++        // The leader snapshots past what the follower has: the follower must take a snapshot.
++        l.upsert(pts(20..30)).unwrap();
++        l.snapshot().unwrap();
++        l.upsert(pts(30..35)).unwrap();
++        assert!(matches!(l.frames_after(f.seq(), 1 << 20), Err(Error::Compacted { .. })));
++        f.install_snapshot(&l.snapshot_bytes().unwrap()).unwrap();
++        assert_eq!(f.seq(), l.seq());
++        assert_eq!(top(&f, [31.0, 3.0, 1.0]), top(&l, [31.0, 3.0, 1.0]));
++
++        // A gap is refused.
++        let (later, _) = {
++            l.upsert(pts(35..36)).unwrap();
++            l.upsert(pts(36..37)).unwrap();
++            l.frames_after(l.seq() - 1, 1 << 20).unwrap()
++        };
++        assert!(f.apply_frames(&later).is_err());
++
++        drop(f);
++        drop(follower);
++        let follower = Engine::open(&dir.path().join("follower"), EngineOptions::default()).unwrap();
++        assert_eq!(follower.get("a").unwrap().info().info.points, 34);
++    }
++
+     #[test]
+     fn catalog_rules() {
+         let dir = tempfile::tempdir().unwrap();
+diff --git a/crates/lodestone-core/src/error.rs b/crates/lodestone-core/src/error.rs
+index 311c8a1..dbfb9e8 100644
+--- a/crates/lodestone-core/src/error.rs
++++ b/crates/lodestone-core/src/error.rs
+@@ -19,6 +19,8 @@ pub enum Error {
+     CollectionExists(String),
+     #[error("the collection has no text field configured, so it has no keyword index")]
+     NoTextIndex,
++    #[error("records before sequence {first} are no longer in the write-ahead log")]
++    Compacted { first: u64 },
+     #[error("corrupt data in {}: {reason}", path.display())]
+     Corrupt { path: PathBuf, reason: String },
+     #[error(transparent)]
+diff --git a/crates/lodestone-server/src/error.rs b/crates/lodestone-server/src/error.rs
+index d5d29f9..60bb061 100644
+--- a/crates/lodestone-server/src/error.rs
++++ b/crates/lodestone-server/src/error.rs
+@@ -44,6 +44,7 @@ impl From<Error> for ApiError {
+             Error::NoTextIndex => (StatusCode::BAD_REQUEST, "no_text_index"),
+             Error::NoSuchCollection(_) => (StatusCode::NOT_FOUND, "collection_not_found"),
+             Error::CollectionExists(_) => (StatusCode::CONFLICT, "collection_exists"),
++            Error::Compacted { .. } => (StatusCode::GONE, "compacted"),
+             Error::Corrupt { .. } | Error::Io(_) | Error::Json(_) => {
+                 (StatusCode::INTERNAL_SERVER_ERROR, "internal")
+             }

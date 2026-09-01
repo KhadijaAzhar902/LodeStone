@@ -1,0 +1,344 @@
+Subject: [PATCH 0013/0040] Add the ann benchmark
+
+Date: 29 September
+
+Builds an index in memory from synthetic clustered data or a TEXMEX dataset (SIFT, GIST)
+and reports build speed, recall@k against exact results and queries per second for a range
+of ef values.
+
+---
+ .gitignore                         |   2 +
+ Cargo.lock                         |   7 ++
+ Cargo.toml                         |   3 +-
+ crates/lodestone-bench/Cargo.toml  |  15 ++++
+ crates/lodestone-bench/src/data.rs |  88 ++++++++++++++++++++
+ crates/lodestone-bench/src/main.rs | 160 +++++++++++++++++++++++++++++++++++++
+ 6 files changed, 274 insertions(+), 1 deletion(-)
+
+diff --git a/.gitignore b/.gitignore
+index ea8c4bf..f5d5c35 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -1 +1,3 @@
+ /target
++# Benchmark datasets
++/datasets/
+diff --git a/Cargo.lock b/Cargo.lock
+index 53cad52..956f7fa 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -68,6 +68,13 @@ version = "0.12.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
+ 
++[[package]]
++name = "lodestone-bench"
++version = "0.1.0-dev"
++dependencies = [
++ "lodestone-core",
++]
++
+ [[package]]
+ name = "lodestone-core"
+ version = "0.1.0-dev"
+diff --git a/Cargo.toml b/Cargo.toml
+index 06727d4..ffa509f 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -1,6 +1,6 @@
+ [workspace]
+ resolver = "3"
+-members = ["crates/lodestone-core"]
++members = ["crates/lodestone-core", "crates/lodestone-bench"]
+ 
+ [workspace.package]
+ version = "0.1.0-dev"
+@@ -10,6 +10,7 @@ license = "MIT"
+ repository = "https://github.com/YOUR-NAME/lodestone"
+ 
+ [workspace.dependencies]
++lodestone-core = { path = "crates/lodestone-core" }
+ serde = { version = "1", features = ["derive"] }
+ serde_json = "1"
+ thiserror = "2"
+diff --git a/crates/lodestone-bench/Cargo.toml b/crates/lodestone-bench/Cargo.toml
+new file mode 100644
+index 0000000..b4b23a1
+--- /dev/null
++++ b/crates/lodestone-bench/Cargo.toml
+@@ -0,0 +1,15 @@
++[package]
++name = "lodestone-bench"
++description = "Recall and throughput benchmarks for Lodestone"
++version.workspace = true
++edition.workspace = true
++rust-version.workspace = true
++license.workspace = true
++repository.workspace = true
++publish = false
++
++[dependencies]
++lodestone-core.workspace = true
++
++[lints]
++workspace = true
+diff --git a/crates/lodestone-bench/src/data.rs b/crates/lodestone-bench/src/data.rs
+new file mode 100644
+index 0000000..be190c6
+--- /dev/null
++++ b/crates/lodestone-bench/src/data.rs
+@@ -0,0 +1,88 @@
++//! Benchmark datasets: synthetic clusters, or the TEXMEX `.fvecs` / `.ivecs` files (SIFT, GIST).
++
++use std::fs::File;
++use std::io::{BufReader, Read};
++use std::path::Path;
++
++pub struct Dataset {
++    pub dim: usize,
++    pub base: Vec<Vec<f32>>,
++    pub queries: Vec<Vec<f32>>,
++    /// Ids of the true nearest neighbours of each query, if the dataset ships them.
++    pub truth: Option<Vec<Vec<u32>>>,
++}
++
++/// xorshift64* with Box-Muller for normal samples: deterministic and dependency-free.
++pub struct Rng(u64);
++
++impl Rng {
++    pub fn new(seed: u64) -> Self {
++        Self(seed.max(1))
++    }
++
++    pub fn next_u64(&mut self) -> u64 {
++        self.0 ^= self.0 >> 12;
++        self.0 ^= self.0 << 25;
++        self.0 ^= self.0 >> 27;
++        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
++    }
++
++    pub fn uniform(&mut self) -> f64 {
++        ((self.next_u64() >> 11) as f64 + 0.5) / (1u64 << 53) as f64
++    }
++
++    pub fn normal(&mut self) -> f32 {
++        let (u, v) = (self.uniform(), self.uniform());
++        ((-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos()) as f32
++    }
++}
++
++/// A mixture of Gaussian clusters, closer to real embeddings than uniform noise. Queries are
++/// drawn from the same mixture.
++pub fn synthetic(n: usize, queries: usize, dim: usize, seed: u64) -> Dataset {
++    let mut rng = Rng::new(seed);
++    let clusters = (n / 1000).clamp(10, 1000);
++    let centers: Vec<Vec<f32>> = (0..clusters).map(|_| (0..dim).map(|_| rng.normal()).collect()).collect();
++    let sample = |rng: &mut Rng| -> Vec<f32> {
++        let c = &centers[(rng.next_u64() % clusters as u64) as usize];
++        c.iter().map(|x| x + 0.35 * rng.normal()).collect()
++    };
++    let base = (0..n).map(|_| sample(&mut rng)).collect();
++    let queries = (0..queries).map(|_| sample(&mut rng)).collect();
++    Dataset { dim, base, queries, truth: None }
++}
++
++fn read_vecs<T>(path: &Path, limit: usize, decode: impl Fn([u8; 4]) -> T) -> std::io::Result<Vec<Vec<T>>> {
++    let mut r = BufReader::new(File::open(path)?);
++    let mut out = Vec::new();
++    let mut head = [0u8; 4];
++    while out.len() < limit {
++        match r.read_exact(&mut head) {
++            Ok(()) => {}
++            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
++            Err(e) => return Err(e),
++        }
++        let dim = u32::from_le_bytes(head) as usize;
++        let mut buf = vec![0u8; dim * 4];
++        r.read_exact(&mut buf)?;
++        out.push(buf.chunks_exact(4).map(|c| decode([c[0], c[1], c[2], c[3]])).collect());
++    }
++    Ok(out)
++}
++
++/// Loads `<prefix>_base.fvecs`, `<prefix>_query.fvecs` and, if present, `<prefix>_groundtruth.ivecs`.
++pub fn texmex(prefix: &str, limit: usize, queries: usize) -> std::io::Result<Dataset> {
++    let base = read_vecs(Path::new(&format!("{prefix}_base.fvecs")), limit, f32::from_le_bytes)?;
++    let q = read_vecs(Path::new(&format!("{prefix}_query.fvecs")), queries, f32::from_le_bytes)?;
++    let gt_path = format!("{prefix}_groundtruth.ivecs");
++    // The shipped ground truth refers to the full base set; only use it when all of it is loaded.
++    let full = read_vecs(Path::new(&format!("{prefix}_base.fvecs")), usize::MAX, |_| 0u8).map(|v| v.len());
++    let truth = match (Path::new(&gt_path).exists(), full) {
++        (true, Ok(total)) if total == base.len() => {
++            Some(read_vecs(Path::new(&gt_path), queries, u32::from_le_bytes)?)
++        }
++        _ => None,
++    };
++    let dim = base.first().map_or(0, Vec::len);
++    Ok(Dataset { dim, base, queries: q, truth })
++}
+diff --git a/crates/lodestone-bench/src/main.rs b/crates/lodestone-bench/src/main.rs
+new file mode 100644
+index 0000000..544ca7e
+--- /dev/null
++++ b/crates/lodestone-bench/src/main.rs
+@@ -0,0 +1,160 @@
++//! `lodestone-bench ann`: build an index in memory and measure recall and queries per second.
++
++mod data;
++
++use std::collections::HashMap;
++use std::time::Instant;
++
++use lodestone_core::{Collection, CollectionConfig, HnswParams, Metric, Point, SearchRequest};
++
++const USAGE: &str = "\
++usage:
++  lodestone-bench ann  [--n 100000] [--dim 128] [--queries 1000] [--texmex PREFIX]
++                       [--metric l2|cosine|dot] [--m 16] [--ef-construction 200] [--k 10]
++                       [--efs 16,32,64,128,256] [--threads N]";
++
++fn args() -> (String, HashMap<String, String>) {
++    let mut it = std::env::args().skip(1);
++    let cmd = it.next().unwrap_or_default();
++    let mut opts = HashMap::new();
++    while let Some(a) = it.next() {
++        match a.strip_prefix("--") {
++            Some(key) => {
++                let v = it.next().unwrap_or_else(|| fail(&format!("--{key} needs a value")));
++                opts.insert(key.to_string(), v);
++            }
++            None => fail(&format!("unexpected argument {a:?}")),
++        }
++    }
++    (cmd, opts)
++}
++
++fn fail(msg: &str) -> ! {
++    eprintln!("{msg}\n{USAGE}");
++    std::process::exit(2)
++}
++
++fn opt<T: std::str::FromStr>(opts: &HashMap<String, String>, key: &str, default: T) -> T {
++    opts.get(key)
++        .map_or(default, |v| v.parse().unwrap_or_else(|_| fail(&format!("--{key} {v:?} is not valid"))))
++}
++
++fn percentile(sorted: &[f64], p: f64) -> f64 {
++    if sorted.is_empty() {
++        return 0.0;
++    }
++    sorted[((sorted.len() - 1) as f64 * p).round() as usize]
++}
++
++fn main() {
++    let (cmd, opts) = args();
++    match cmd.as_str() {
++        "ann" => ann(&opts),
++        _ => fail("choose a command: ann"),
++    }
++}
++
++fn ann(opts: &HashMap<String, String>) {
++    let n: usize = opt(opts, "n", 100_000);
++    let k: usize = opt(opts, "k", 10);
++    let threads: usize = opt(opts, "threads", std::thread::available_parallelism().map_or(4, |p| p.get()));
++    let metric = match opts.get("metric").map_or("l2", String::as_str) {
++        "l2" => Metric::L2,
++        "cosine" => Metric::Cosine,
++        "dot" => Metric::Dot,
++        other => fail(&format!("unknown metric {other}")),
++    };
++    let params = HnswParams { m: opt(opts, "m", 16), ef_construction: opt(opts, "ef-construction", 200) };
++    let efs: Vec<usize> = opts
++        .get("efs")
++        .map_or("16,32,64,128,256", String::as_str)
++        .split(',')
++        .map(|s| s.trim().parse().unwrap_or_else(|_| fail("--efs takes numbers like 16,64,256")))
++        .collect();
++
++    let started = Instant::now();
++    let ds = match opts.get("texmex") {
++        Some(prefix) => data::texmex(prefix, n, opt(opts, "queries", 1000))
++            .unwrap_or_else(|e| fail(&format!("{prefix}: {e}"))),
++        None => data::synthetic(n, opt(opts, "queries", 1000), opt(opts, "dim", 128), 42),
++    };
++    let source =
++        opts.get("texmex").map_or("synthetic Gaussian clusters".to_string(), |p| format!("TEXMEX {p}"));
++    println!("dataset: {source}: {} vectors, {} dims, {} queries", ds.base.len(), ds.dim, ds.queries.len());
++    println!("loaded in {:.1}s", started.elapsed().as_secs_f64());
++
++    let config = CollectionConfig { dim: ds.dim, metric, hnsw: params, text_field: None };
++    let mut coll = Collection::new(config);
++    let started = Instant::now();
++    for (chunk_no, chunk) in ds.base.chunks(10_000).enumerate() {
++        let points: Vec<Point> = chunk
++            .iter()
++            .enumerate()
++            .map(|(i, v)| Point { id: (chunk_no * 10_000 + i) as u64, vector: v.clone(), payload: None })
++            .collect();
++        coll.apply_upsert(&points);
++    }
++    let build = started.elapsed().as_secs_f64();
++    println!(
++        "index built in {build:.1}s ({:.0} inserts/s, one thread; m={}, ef_construction={})",
++        ds.base.len() as f64 / build,
++        params.m,
++        params.ef_construction
++    );
++
++    // Ground truth: shipped with the dataset, or computed by exact search on all threads.
++    let truth: Vec<Vec<u64>> = match &ds.truth {
++        Some(t) => t.iter().map(|ids| ids.iter().take(k).map(|i| u64::from(*i)).collect()).collect(),
++        None => {
++            let started = Instant::now();
++            let t = parallel_map(&ds.queries, threads, |q| {
++                let r = SearchRequest { vector: q.clone(), k, exact: true, ..Default::default() };
++                coll.search(&r).expect("search").iter().map(|h| h.id).collect()
++            });
++            println!("exact ground truth computed in {:.1}s", started.elapsed().as_secs_f64());
++            t
++        }
++    };
++
++    println!();
++    println!("| ef | recall@{k} | QPS (1 thread) | p50 ms | p99 ms | QPS ({threads} threads) |");
++    println!("|---:|---:|---:|---:|---:|---:|");
++    for ef in efs {
++        let mut latencies = Vec::with_capacity(ds.queries.len());
++        let mut found = 0usize;
++        let started = Instant::now();
++        for (q, t) in ds.queries.iter().zip(&truth) {
++            let r = SearchRequest { vector: q.clone(), k, ef: Some(ef), ..Default::default() };
++            let t0 = Instant::now();
++            let hits = coll.search(&r).expect("search");
++            latencies.push(t0.elapsed().as_secs_f64() * 1000.0);
++            found += hits.iter().filter(|h| t.contains(&h.id)).count();
++        }
++        let single_qps = ds.queries.len() as f64 / started.elapsed().as_secs_f64();
++        latencies.sort_by(f64::total_cmp);
++        let started = Instant::now();
++        let rounds = 3;
++        for _ in 0..rounds {
++            parallel_map(&ds.queries, threads, |q| {
++                let r = SearchRequest { vector: q.clone(), k, ef: Some(ef), ..Default::default() };
++                coll.search(&r).expect("search").len()
++            });
++        }
++        let multi_qps = (ds.queries.len() * rounds) as f64 / started.elapsed().as_secs_f64();
++        let recall = found as f64 / (truth.iter().map(Vec::len).sum::<usize>()) as f64;
++        println!(
++            "| {ef} | {recall:.4} | {single_qps:.0} | {:.3} | {:.3} | {multi_qps:.0} |",
++            percentile(&latencies, 0.5),
++            percentile(&latencies, 0.99)
++        );
++    }
++}
++
++fn parallel_map<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
++    let chunk = items.len().div_ceil(threads.max(1)).max(1);
++    std::thread::scope(|s| {
++        let handles: Vec<_> =
++            items.chunks(chunk).map(|c| s.spawn(|| c.iter().map(&f).collect::<Vec<R>>())).collect();
++        handles.into_iter().flat_map(|h| h.join().expect("worker")).collect()
++    })
++}

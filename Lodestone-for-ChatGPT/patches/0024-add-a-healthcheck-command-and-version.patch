@@ -1,0 +1,76 @@
+Subject: [PATCH 0024/0040] Add a healthcheck command and --version
+
+Date: 23 October
+
+`lodestone healthcheck` asks the local server's /readyz over a plain TCP connection, so a
+container image needs no curl for its health check.
+
+---
+ crates/lodestone-server/src/main.rs | 42 +++++++++++++++++++++++++++++++++++++
+ 1 file changed, 42 insertions(+)
+
+diff --git a/crates/lodestone-server/src/main.rs b/crates/lodestone-server/src/main.rs
+index a9f5333..c483bd8 100644
+--- a/crates/lodestone-server/src/main.rs
++++ b/crates/lodestone-server/src/main.rs
+@@ -1,4 +1,7 @@
++use std::io::{Read, Write};
++use std::net::{SocketAddr, TcpStream};
+ use std::process::ExitCode;
++use std::time::Duration;
+ 
+ use lodestone_server::config::Config;
+ use tracing_subscriber::EnvFilter;
+@@ -35,6 +38,31 @@ async fn shutdown_signal() {
+     tracing::info!("shutting down");
+ }
+ 
++/// `lodestone healthcheck`: asks the local server's `/readyz`, for container health checks
++/// (the image has no curl).
++fn healthcheck(cfg: &Config) -> ExitCode {
++    let addr = SocketAddr::from(([127, 0, 0, 1], cfg.listen.port()));
++    let check = || -> std::io::Result<bool> {
++        let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
++        s.set_read_timeout(Some(Duration::from_secs(5)))?;
++        s.write_all(b"GET /readyz HTTP/1.0\r\nHost: localhost\r\n\r\n")?;
++        let mut reply = String::new();
++        s.read_to_string(&mut reply)?;
++        Ok(reply.starts_with("HTTP/1.0 200") || reply.starts_with("HTTP/1.1 200"))
++    };
++    match check() {
++        Ok(true) => ExitCode::SUCCESS,
++        Ok(false) => {
++            eprintln!("not ready");
++            ExitCode::FAILURE
++        }
++        Err(e) => {
++            eprintln!("cannot reach {addr}: {e}");
++            ExitCode::FAILURE
++        }
++    }
++}
++
+ #[tokio::main]
+ async fn main() -> ExitCode {
+     let cfg = match Config::from_env() {
+@@ -44,6 +72,20 @@ async fn main() -> ExitCode {
+             return ExitCode::from(2);
+         }
+     };
++    match std::env::args().nth(1).as_deref() {
++        None => {}
++        Some("healthcheck") => return healthcheck(&cfg),
++        Some("--version") => {
++            println!("lodestone {}", env!("CARGO_PKG_VERSION"));
++            return ExitCode::SUCCESS;
++        }
++        Some(other) => {
++            eprintln!(
++                "lodestone: unknown argument {other:?}; configure it with LODESTONE_* environment variables"
++            );
++            return ExitCode::from(2);
++        }
++    }
+     init_logging(cfg.log_json);
+     let app = match lodestone_server::build(&cfg).await {
+         Ok(app) => app,

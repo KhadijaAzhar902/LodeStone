@@ -1,0 +1,48 @@
+Subject: [PATCH 0019/0040] Fix filter errors being reported as invalid JSON
+
+Date: 14 October
+
+Filters are parsed while the request body is deserialised, so a bad filter was rejected by
+the JSON extractor with 422 invalid_json and serde's position suffix. Report it as 400
+invalid_filter with the filter's own message, like the other filter errors.
+
+---
+ crates/lodestone-server/src/error.rs | 6 ++++++
+ crates/lodestone-server/tests/api.rs | 7 +++++++
+ 2 files changed, 13 insertions(+)
+
+diff --git a/crates/lodestone-server/src/error.rs b/crates/lodestone-server/src/error.rs
+index 834e7a3..d5d29f9 100644
+--- a/crates/lodestone-server/src/error.rs
++++ b/crates/lodestone-server/src/error.rs
+@@ -74,6 +74,12 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for JsonBody<T> {
+             Err(rejection) => {
+                 let status = rejection.status();
+                 let text = rejection.body_text();
++                // Filters are parsed while the body is deserialised; report them as filter errors.
++                if let Some(at) = text.find("invalid filter: ") {
++                    let msg = &text[at..];
++                    let msg = msg.rfind(" at line ").map_or(msg, |end| &msg[..end]);
++                    return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_filter", msg));
++                }
+                 let code =
+                     if status == StatusCode::PAYLOAD_TOO_LARGE { "body_too_large" } else { "invalid_json" };
+                 Err(ApiError::new(status, code, text))
+diff --git a/crates/lodestone-server/tests/api.rs b/crates/lodestone-server/tests/api.rs
+index 8882b4e..79a6a27 100644
+--- a/crates/lodestone-server/tests/api.rs
++++ b/crates/lodestone-server/tests/api.rs
+@@ -130,6 +130,13 @@ async fn errors_are_reported_clearly() {
+             "/v1/collections/docs/search",
+             Some(json!({ "vector": [1.0, 2.0] })),
+         ),
++        (
++            400,
++            "invalid_filter",
++            Method::POST,
++            "/v1/collections/docs/search",
++            Some(json!({ "vector": vec![1.0; 8], "filter": { "must": [{ "key": "a" }] } })),
++        ),
+         (
+             400,
+             "invalid_request",

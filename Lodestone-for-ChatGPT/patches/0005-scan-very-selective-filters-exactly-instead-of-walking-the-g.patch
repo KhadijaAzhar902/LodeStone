@@ -1,0 +1,92 @@
+Subject: [PATCH 0005/0040] Scan very selective filters exactly instead of walking the graph
+
+Date: 6 September
+
+When only a few points match, the graph search visits many rejected nodes for every
+accepted one and can miss matches. The share of matching points is estimated from a sample;
+below 3% the matches are scanned exactly, above it the candidate list is widened in
+proportion.
+
+---
+ crates/lodestone-core/src/collection.rs | 40 +++++++++++++++++++++++++++++++--
+ 1 file changed, 38 insertions(+), 2 deletions(-)
+
+diff --git a/crates/lodestone-core/src/collection.rs b/crates/lodestone-core/src/collection.rs
+index 85a4531..c7a4b56 100644
+--- a/crates/lodestone-core/src/collection.rs
++++ b/crates/lodestone-core/src/collection.rs
+@@ -16,6 +16,10 @@ pub const MAX_DIM: usize = 4096;
+ pub const MAX_K: usize = 1000;
+ pub const DEFAULT_EF: usize = 128;
+ const MAX_PAYLOAD_BYTES: usize = 1 << 20;
++/// Below this share of matching points a filtered search scans the matches exactly instead of
++/// walking the graph, where it would visit many rejected nodes for each accepted one.
++const EXACT_SCAN_SELECTIVITY: f64 = 0.03;
++const SELECTIVITY_SAMPLE: usize = 512;
+ 
+ pub type Payload = Map<String, Value>;
+ 
+@@ -247,6 +251,23 @@ impl Collection {
+                 .is_none_or(|f| f.matches(self.ids[offset as usize], self.payloads[offset as usize].as_ref()))
+     }
+ 
++    /// Share of live points matching the filter, estimated from an evenly spaced sample.
++    fn selectivity(&self, filter: &Filter) -> f64 {
++        let total = self.ids.len();
++        let step = (total / SELECTIVITY_SAMPLE).max(1);
++        let (mut seen, mut hit) = (0usize, 0usize);
++        for o in (0..total).step_by(step) {
++            if self.deleted.contains(o as u32) {
++                continue;
++            }
++            seen += 1;
++            if filter.matches(self.ids[o], self.payloads[o].as_ref()) {
++                hit += 1;
++            }
++        }
++        if seen == 0 { 0.0 } else { hit as f64 / seen as f64 }
++    }
++
+     fn exact_scan(&self, q: &[f32], k: usize, filter: Option<&Filter>) -> Vec<Neighbor> {
+         let mut heap: BinaryHeap<Neighbor> = BinaryHeap::with_capacity(k + 1);
+         for o in 0..self.ids.len() as u32 {
+@@ -271,7 +292,16 @@ impl Collection {
+         match filter.filter(|f| !f.is_empty()) {
+             None if self.deleted.is_empty() => self.index.search(&self.vectors, q, k, ef, None),
+             None => self.index.search(&self.vectors, q, k, ef, Some(&|o| !self.deleted.contains(o))),
+-            Some(f) => self.index.search(&self.vectors, q, k, ef, Some(&|o| self.matches(o, Some(f)))),
++            Some(f) => {
++                let share = self.selectivity(f);
++                if share < EXACT_SCAN_SELECTIVITY {
++                    self.exact_scan(q, k, Some(f))
++                } else {
++                    // Fewer matches per visited node: widen the candidate list accordingly.
++                    let ef = ((ef as f64 / share).ceil() as usize).min(ef * 8);
++                    self.index.search(&self.vectors, q, k, ef, Some(&|o| self.matches(o, Some(f))))
++                }
++            }
+         }
+     }
+ 
+@@ -363,7 +393,7 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn filtered_search_matches_exact_results() {
++    fn filtered_search_uses_index_or_exact_scan() {
+         let c = circle(2000);
+         // Broad filter (a quarter of points): graph search.
+         let f: Filter = serde_json::from_value(json!({"must": [{"key": "quadrant", "match": 2}]})).unwrap();
+@@ -379,6 +409,12 @@ mod tests {
+         r.exact = true;
+         let exact: Vec<u64> = c.search(&r).unwrap().iter().map(|h| h.id).collect();
+         assert_eq!(approx, exact);
++        // Very selective filter: exact scan over matches.
++        let f: Filter = serde_json::from_value(json!({"must": [{"has_id": [7, 1500]}]})).unwrap();
++        let mut r = req(vec![1.0, 0.0], 5);
++        r.filter = Some(f);
++        let ids: Vec<u64> = c.search(&r).unwrap().iter().map(|h| h.id).collect();
++        assert_eq!(ids, [7, 1500]);
+     }
+ 
+     #[test]

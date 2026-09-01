@@ -1,0 +1,185 @@
+Subject: [PATCH 0031/0040] Add an HTTP load test to the benchmark tool
+
+Date: 8 November
+
+`lodestone-bench http` loads points through the REST API in batches, then runs concurrent
+search clients for a fixed time and reports requests per second and latency percentiles.
+
+---
+ Cargo.lock                         |   3 ++
+ crates/lodestone-bench/Cargo.toml  |   3 ++
+ crates/lodestone-bench/src/main.rs | 106 +++++++++++++++++++++++++++++++++++--
+ 3 files changed, 109 insertions(+), 3 deletions(-)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 8adf7f6..dca10ce 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -433,6 +433,9 @@ name = "lodestone-bench"
+ version = "0.1.0-dev"
+ dependencies = [
+  "lodestone-core",
++ "reqwest",
++ "serde_json",
++ "tokio",
+ ]
+ 
+ [[package]]
+diff --git a/crates/lodestone-bench/Cargo.toml b/crates/lodestone-bench/Cargo.toml
+index b4b23a1..c265faa 100644
+--- a/crates/lodestone-bench/Cargo.toml
++++ b/crates/lodestone-bench/Cargo.toml
+@@ -10,6 +10,9 @@ publish = false
+ 
+ [dependencies]
+ lodestone-core.workspace = true
++serde_json.workspace = true
++tokio.workspace = true
++reqwest.workspace = true
+ 
+ [lints]
+ workspace = true
+diff --git a/crates/lodestone-bench/src/main.rs b/crates/lodestone-bench/src/main.rs
+index 544ca7e..6328241 100644
+--- a/crates/lodestone-bench/src/main.rs
++++ b/crates/lodestone-bench/src/main.rs
+@@ -1,9 +1,12 @@
+ //! `lodestone-bench ann`: build an index in memory and measure recall and queries per second.
++//! `lodestone-bench http`: load-test a running server's search endpoint.
+ 
+ mod data;
+ 
+ use std::collections::HashMap;
+-use std::time::Instant;
++use std::sync::Arc;
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::time::{Duration, Instant};
+ 
+ use lodestone_core::{Collection, CollectionConfig, HnswParams, Metric, Point, SearchRequest};
+ 
+@@ -11,7 +14,9 @@ const USAGE: &str = "\
+ usage:
+   lodestone-bench ann  [--n 100000] [--dim 128] [--queries 1000] [--texmex PREFIX]
+                        [--metric l2|cosine|dot] [--m 16] [--ef-construction 200] [--k 10]
+-                       [--efs 16,32,64,128,256] [--threads N]";
++                       [--efs 16,32,64,128,256] [--threads N]
++  lodestone-bench http --url http://127.0.0.1:7700 [--collection bench] [--dim 128] [--n 100000]
++                       [--concurrency 32] [--seconds 20] [--k 10] [--api-key KEY] [--skip-load]";
+ 
+ fn args() -> (String, HashMap<String, String>) {
+     let mut it = std::env::args().skip(1);
+@@ -19,6 +24,9 @@ fn args() -> (String, HashMap<String, String>) {
+     let mut opts = HashMap::new();
+     while let Some(a) = it.next() {
+         match a.strip_prefix("--") {
++            Some("skip-load") => {
++                opts.insert("skip-load".into(), "1".into());
++            }
+             Some(key) => {
+                 let v = it.next().unwrap_or_else(|| fail(&format!("--{key} needs a value")));
+                 opts.insert(key.to_string(), v);
+@@ -50,7 +58,8 @@ fn main() {
+     let (cmd, opts) = args();
+     match cmd.as_str() {
+         "ann" => ann(&opts),
+-        _ => fail("choose a command: ann"),
++        "http" => tokio::runtime::Runtime::new().expect("runtime").block_on(http(&opts)),
++        _ => fail("choose a command: ann or http"),
+     }
+ }
+ 
+@@ -158,3 +167,94 @@ fn parallel_map<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) ->
+         handles.into_iter().flat_map(|h| h.join().expect("worker")).collect()
+     })
+ }
++
++async fn http(opts: &HashMap<String, String>) {
++    let url = opts.get("url").cloned().unwrap_or_else(|| "http://127.0.0.1:7700".into());
++    let name = opts.get("collection").cloned().unwrap_or_else(|| "bench".into());
++    let dim: usize = opt(opts, "dim", 128);
++    let n: usize = opt(opts, "n", 100_000);
++    let k: usize = opt(opts, "k", 10);
++    let concurrency: usize = opt(opts, "concurrency", 32);
++    let seconds: u64 = opt(opts, "seconds", 20);
++    let key = opts.get("api-key").cloned();
++    let client = reqwest::Client::builder().pool_max_idle_per_host(concurrency).build().expect("client");
++    let auth = |req: reqwest::RequestBuilder| match &key {
++        Some(k) => req.bearer_auth(k),
++        None => req,
++    };
++    let ds = data::synthetic(if opts.contains_key("skip-load") { 0 } else { n }, 2000, dim, 7);
++
++    if !opts.contains_key("skip-load") {
++        let cfg = serde_json::json!({ "dim": dim, "metric": "l2" });
++        let resp =
++            auth(client.put(format!("{url}/v1/collections/{name}"))).json(&cfg).send().await.expect("create");
++        println!("create collection: HTTP {}", resp.status());
++        let started = Instant::now();
++        for (b, chunk) in ds.base.chunks(1000).enumerate() {
++            let points: Vec<serde_json::Value> = chunk
++                .iter()
++                .enumerate()
++                .map(|(i, v)| serde_json::json!({ "id": b * 1000 + i, "vector": v }))
++                .collect();
++            let resp = auth(client.put(format!("{url}/v1/collections/{name}/points")))
++                .json(&serde_json::json!({ "points": points }))
++                .send()
++                .await
++                .expect("upsert");
++            assert!(resp.status().is_success(), "upsert failed: HTTP {}", resp.status());
++        }
++        let secs = started.elapsed().as_secs_f64();
++        println!("loaded {n} points in {secs:.1}s ({:.0} points/s, batches of 1000)", n as f64 / secs);
++    }
++
++    let queries = Arc::new(ds.queries);
++    let stop = Arc::new(AtomicBool::new(false));
++    let errors = Arc::new(AtomicU64::new(0));
++    let started = Instant::now();
++    let workers: Vec<_> = (0..concurrency)
++        .map(|w| {
++            let (client, queries, stop, errors) =
++                (client.clone(), queries.clone(), stop.clone(), errors.clone());
++            let (url, name, key) = (url.clone(), name.clone(), key.clone());
++            tokio::spawn(async move {
++                let mut lat = Vec::new();
++                let mut i = w;
++                while !stop.load(Ordering::Relaxed) {
++                    let body = serde_json::json!({ "vector": queries[i % queries.len()], "k": k });
++                    let mut req = client.post(format!("{url}/v1/collections/{name}/search")).json(&body);
++                    if let Some(k) = &key {
++                        req = req.bearer_auth(k);
++                    }
++                    let t0 = Instant::now();
++                    match req.send().await {
++                        Ok(r) if r.status().is_success() => {
++                            let _ = r.bytes().await;
++                            lat.push(t0.elapsed().as_secs_f64() * 1000.0);
++                        }
++                        _ => {
++                            errors.fetch_add(1, Ordering::Relaxed);
++                        }
++                    }
++                    i += concurrency;
++                }
++                lat
++            })
++        })
++        .collect();
++    tokio::time::sleep(Duration::from_secs(seconds)).await;
++    stop.store(true, Ordering::Relaxed);
++    let mut lat = Vec::new();
++    for w in workers {
++        lat.extend(w.await.expect("worker"));
++    }
++    let secs = started.elapsed().as_secs_f64();
++    lat.sort_by(f64::total_cmp);
++    println!(
++        "search: {concurrency} clients, {secs:.0}s: {:.0} req/s, p50 {:.2} ms, p95 {:.2} ms, p99 {:.2} ms, {} errors",
++        lat.len() as f64 / secs,
++        percentile(&lat, 0.5),
++        percentile(&lat, 0.95),
++        percentile(&lat, 0.99),
++        errors.load(Ordering::Relaxed)
++    );
++}

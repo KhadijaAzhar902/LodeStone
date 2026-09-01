@@ -1,0 +1,808 @@
+{
+  "months": [
+    [
+      "September",
+      "The engine: distance functions, HNSW, filters, keyword search, durability"
+    ],
+    [
+      "October",
+      "The server: REST API, metrics, replication, sharding, containers"
+    ],
+    [
+      "November",
+      "Python client, examples, documentation, measurements"
+    ],
+    [
+      "December",
+      "Benchmarks and the first release"
+    ]
+  ],
+  "patches": [
+    {
+      "number": 1,
+      "file": "0001-start-the-lodestone-workspace-with-the-distance-functions.patch",
+      "message": "Start the Lodestone workspace with the distance functions",
+      "body": "Cargo workspace with the lodestone-core crate. Cosine, dot product and L2 distance with\nunrolled loops; scores are reported so that higher always means closer.",
+      "date": "1 September",
+      "month": "September",
+      "milestone": "",
+      "tree": "b9a240b9ee507fc679577091ffa97b4b56c0b029",
+      "changed": [
+        ".gitignore",
+        "Cargo.lock",
+        "Cargo.toml",
+        "LICENSE",
+        "README.md",
+        "crates/lodestone-core/Cargo.toml",
+        "crates/lodestone-core/src/distance.rs",
+        "crates/lodestone-core/src/lib.rs",
+        "rustfmt.toml"
+      ],
+      "rust": true,
+      "python_client": false,
+      "pyproject_changed": false,
+      "files": 9
+    },
+    {
+      "number": 2,
+      "file": "0002-add-the-hnsw-index.patch",
+      "message": "Add the HNSW index",
+      "body": "Hierarchical navigable small world graph with the neighbour selection heuristic from the\npaper, deterministic levels and reusable visited lists. Vectors are stored contiguously.\nTests are built with optimisations because they build indexes of thousands of points.",
+      "date": "2 September",
+      "month": "September",
+      "milestone": "",
+      "tree": "9c4772055b1a9b1e389b5209345a32b6c4ebbc54",
+      "changed": [
+        "Cargo.toml",
+        "crates/lodestone-core/src/hnsw.rs",
+        "crates/lodestone-core/src/lib.rs",
+        "crates/lodestone-core/src/vectors.rs"
+      ],
+      "rust": true,
+      "python_client": false,
+      "pyproject_changed": false,
+      "files": 11
+    },
+    {
+      "number": 3,
+      "file": "0003-add-payload-filters.patch",
+      "message": "Add payload filters",
+      "body": "must / should / must_not clauses with match, any, range, exists and has_id conditions,\ndotted paths into nested objects and nested filters. Invalid filters fail while parsing\nwith a message that names the problem.",
+      "date": "3 September",
+      "month": "September",
+      "milestone": "",
+      "tree": "73356797a8d7ffcae44a38220c30edc1fb8fad14",
+      "changed": [
+        "Cargo.lock",
+        "Cargo.toml",
+        "crates/lodestone-core/Cargo.toml",
+        "crates/lodestone-core/src/error.rs",
+        "crates/lodestone-core/src/filter.rs",
+        "crates/lodestone-core/src/lib.rs"
+      ],
+      "rust": true,
+      "python_client": false,
+      "pyproject_changed": false,
+      "files": 13
+    },
+    {
+      "number": 4,
+      "file": "0004-add-collections-upsert-delete-get-and-filtered-search.patch",
+      "message": "Add collections: upsert, delete, get and filtered search",
+      "body": "A collection keeps vectors, ids, payloads and the graph together. Updates and deletes mark\nthe old entry as deleted; searches skip deleted entries and apply the filter while walking\nthe graph. exact: true compares against every point, for checking recall.",
+      "date": "4 September",
+      "month": "September",
+      "milestone": "",
+      "tree": "d217ace71095b74a2078f49cbb467781507c2e5b",
+      "changed": [
+        "crates/lodestone-core/src/bitset.rs",
+        "crates/lodestone-core/src/collection.rs",
+        "crates/lodestone-core/src/lib.rs"
+      ],
+      "rust": true,
+      "python_client": false,
+      "pyproject_changed": false,
+      "files": 15
+    },
+    {
+      "number": 5,
+      "file": "0005-scan-very-selective-filters-exactly-instead-of-walking-the-g.patch",
+      "message": "Scan very selective filters exactly instead of walking the graph",
+      "body": "When only a few points match, the graph search visits many rejected nodes for every\naccepted one and can miss matches. The share of matching points is estimated from a sample;\nbelow 3% the matches are scanned exactly, above it the candidate list is widened in\nproportion.",
+      "date": "6 September",
+      "month": "September",
+      "milestone": "",
+      "tree": "1ed25ce8d8866427d2b730eb2200767db57415a6",
+      "changed": [
+        "crates/lodestone-core/src/collection.rs"
+      ],
+      "rust": true,
+      "python_client": false,
+      "pyproject_changed": false,
+      "files": 15
+    },
+    {
+      "number": 6,
+      "file": "0006-add-a-bm25-keyword-index.patch",
+      "message": "Add a BM25 keyword index",
+      "body": "Tokenizer with lowercasing and a small stopword list, an inverted index with BM25 scoring\n(k1 = 1.2, b = 0.75), and reciprocal rank fusion for combining ranked lists.",
+      "date": "8 September",
+      "month": "September",
+      "milestone": "",
+      "tree": "d64e80ffccdbc6f93c5bab0f5bbbc55718ebb950",
+      "changed": [
+        "crates/lodestone-core/src/lib.rs",
+        "crates/lodestone-core/src/text.rs"
+      ],
+      "rust": true,
+      "python_client": false,
+      "pyproject_changed": false,
+      "files": 16
+    },
+    {
+      "number": 7,
+      "file": "0007-add-keyword-and-hybrid-search-to-collections.patch",
+      "message": "Add keyword and hybrid search to collections",
+      "body": "A collection can name a payload field as its text field; that field is indexed for keyword\nsearch. Hybrid search runs the vector and keyword searches with the same filter and fuses\nthe two ranked lists with reciprocal rank fusion.",
+      "date": "12 September",
+      "month": "September",
+      "milestone": "",
+      "tree": "f15abc1a3a0704a98e3b50494d4f48944c0a7c2a",
+      "changed": [
+        "crates/lodestone-core/src/collection.rs",
+        "crates/lodestone-core/src/error.rs",
+        "crates/lodestone-core/src/lib.rs"
+      ],
+      "rust": true,
+      "python_client": false,
+      "pyproject_changed": false,
+      "files": 16
+    },
+    {
+      "number": 8,
+      "file": "0008-add-checksummed-binary-encoding-helpers.patch",
+      "message": "Add checksummed binary encoding helpers",
+      "body": "Little-endian readers and writers that keep a running CRC32, with length limits on\neverything read so a corrupt file cannot ask for huge allocations.",
+      "date": "16 September",
+      "month": "September",
+      "milestone": "",
+      "tree": "b31d0a2550cec7be91f4b815dd185411a0b2d9b9",
+      "changed": [
+        "Cargo.lock",
+        "Cargo.toml",
+        "crates/lodestone-core/Cargo.toml",
+        "crates/lodestone-core/src/codec.rs",
+        "crates/lodestone-core/src/lib.rs"
+      ],
+      "rust": true,
+      "python_client": false,
+      "pyproject_changed": false,
+      "files": 17
+    },
+    {
+      "number": 9,
+      "file": "0009-write-and-read-collection-snapshots.patch",
+      "message": "Write and read collection snapshots",
+      "body": "A snapshot holds vectors, ids, the deleted set, payloads and the graph, so loading it does\nnot rebuild the index. It starts with a magic number and the sequence number it covers and\nends with a CRC32 of everything before it.",
+      "date": "17 September",
+      "month": "September",
+      "milestone": "",
+      "tree": "0595062bb3d72ffd0a20e2a9448c7b76131f4eed",
+      "changed": [
+        "crates/lodestone-core/src/bitset.rs",
+        "crates/lodestone-core/src/collection.rs",
+        "crates/lodestone-core/src/hnsw.rs",
+        "crates/lodestone-core/src/vectors.rs"
+      ],
+      "rust": true,
+      "python_client": false,
+      "pyproject_changed": false,
+      "files": 17
+    },
+    {
+      "number": 10,
+      "file": "0010-add-the-write-ahead-log.patch",
+      "message": "Add the write-ahead log",
+      "body": "Every change is a frame: length, CRC32 and a body with the operation and its sequence\nnumber. On open the log is read up to the first incomplete or corrupt frame and cut there,\nwhich is what a crash in the middle of a write leaves behind.",
+      "date": "19 September",
+      "month": "September",
+      "milestone": "",
+      "tree": "97494125eae8811a99c4b3d0f50375c9d0497c01",
+      "changed": [
+        "Cargo.lock",
+        "Cargo.toml",
+        "crates/lodestone-core/Cargo.toml",
+        "crates/lodestone-core/src/error.rs",
+        "crates/lodestone-core/src/lib.rs",
+        "crates/lodestone-core/src/wal.rs"
+      ],
+      "rust": true,
+      "python_client": false,
+      "pyproject_changed": false,
+      "files": 18
+    },
+    {
+      "number": 11,
+      "file": "0011-add-the-durable-engine-collections-on-disk-with-log-replay.patch",
+      "message": "Add the durable engine: collections on disk with log replay",
+      "body": "Each collection lives in its own directory with config.json, snapshot.bin and wal.log.\nA write is logged (and fsynced when configured) before it is applied, under the collection's\nwrite lock. On open the snapshot is loaded and the log replayed. Snapshots are written under\nthe read lock so searches continue, then the log is cut down to what the snapshot lacks.",
+      "date": "21 September",
+      "month": "September",
+      "milestone": "",
+      "tree": "2df5e942c0724a2de7756b8f856c1a7e6b492608",
+      "changed": [
+        "crates/lodestone-core/src/engine.rs",
+        "crates/lodestone-core/src/error.rs",
+        "crates/lodestone-core/src/lib.rs"
+      ],
+      "rust": true,
+      "python_client": false,
+      "pyproject_changed": false,
+      "files": 19
+    },
+    {
+      "number": 12,
+      "file": "0012-add-optimize-rebuild-the-index-without-deleted-entries.patch",
+      "message": "Add optimize: rebuild the index without deleted entries",
+      "body": "Updates and deletes leave old entries in the graph. optimize builds a fresh index from the\nlive points while searches and writes go on, replays the writes made in the meantime from\nthe log, swaps the index in and writes a snapshot.",
+      "date": "26 September",
+      "month": "September",
+      "milestone": "",
+      "tree": "7e6b2a0c04c17de011afe9a72453fcfa68b42e35",
+      "changed": [
+        "crates/lodestone-core/src/collection.rs",
+        "crates/lodestone-core/src/engine.rs"
+      ],
+      "rust": true,
+      "python_client": false,
+      "pyproject_changed": false,
+      "files": 19
+    },
+    {
+      "number": 13,
+      "file": "0013-add-the-ann-benchmark.patch",
+      "message": "Add the ann benchmark",
+      "body": "Builds an index in memory from synthetic clustered data or a TEXMEX dataset (SIFT, GIST)\nand reports build speed, recall@k against exact results and queries per second for a range\nof ef values.",
+      "date": "29 September",
+      "month": "September",
+      "milestone": "",
+      "tree": "d0c650b24d5a1eb6cba5d7b8c2d6310af8ea90f9",
+      "changed": [
+        ".gitignore",
+        "Cargo.lock",
+        "Cargo.toml",
+        "crates/lodestone-bench/Cargo.toml",
+        "crates/lodestone-bench/src/data.rs",
+        "crates/lodestone-bench/src/main.rs"
+      ],
+      "rust": true,
+      "python_client": false,
+      "pyproject_changed": false,
+      "files": 22
+    },
+    {
+      "number": 14,
+      "file": "0014-add-the-http-server.patch",
+      "message": "Add the HTTP server",
+      "body": "axum server exposing collections, points and vector, keyword and hybrid search under /v1,\nconfigured with LODESTONE_* environment variables. Engine calls run on the blocking pool.\nErrors have one JSON shape with a stable code. Integration tests start the real binary.",
+      "date": "2 October",
+      "month": "October",
+      "milestone": "",
+      "tree": "8bcd4d861d32cee5d75bde9eaf87cecf4e7f6359",
+      "changed": [
+        ".gitignore",
+        "Cargo.lock",
+        "Cargo.toml",
+        "crates/lodestone-server/Cargo.toml",
+        "crates/lodestone-server/src/api.rs",
+        "crates/lodestone-server/src/config.rs",
+        "crates/lodestone-server/src/error.rs",
+        "crates/lodestone-server/src/lib.rs",
+        "crates/lodestone-server/src/main.rs",
+        "crates/lodestone-server/tests/api.rs",
+        "crates/lodestone-server/tests/common/mod.rs"
+      ],
+      "rust": true,
+      "python_client": false,
+      "pyproject_changed": false,
+      "files": 30
+    },
+    {
+      "number": 15,
+      "file": "0015-expose-prometheus-metrics.patch",
+      "message": "Expose Prometheus metrics",
+      "body": "Request counts and a latency histogram per route template, and gauges per collection,\nwritten in the text exposition format without a metrics library.",
+      "date": "5 October",
+      "month": "October",
+      "milestone": "",
+      "tree": "3e03ae17c0e54bb958ffd0ee97466de00eb7a894",
+      "changed": [
+        "crates/lodestone-server/src/api.rs",
+        "crates/lodestone-server/src/lib.rs",
+        "crates/lodestone-server/src/metrics.rs",
+        "crates/lodestone-server/tests/api.rs"
+      ],
+      "rust": true,
+      "python_client": false,
+      "pyproject_changed": false,
+      "files": 31
+    },
+    {
+      "number": 16,
+      "file": "0016-protect-the-api-with-an-optional-key.patch",
+      "message": "Protect the API with an optional key",
+      "body": "With LODESTONE_API_KEY set, every /v1 request needs Authorization: Bearer <key>. The key\nis compared in constant time. /healthz and /metrics stay open for probes and scrapers.",
+      "date": "7 October",
+      "month": "October",
+      "milestone": "",
+      "tree": "76f6f202ed436816995bcccd96b5774cb8d79dc7",
+      "changed": [
+        "crates/lodestone-server/src/api.rs",
+        "crates/lodestone-server/src/config.rs",
+        "crates/lodestone-server/src/lib.rs",
+        "crates/lodestone-server/tests/api.rs",
+        "crates/lodestone-server/tests/common/mod.rs"
+      ],
+      "rust": true,
+      "python_client": false,
+      "pyproject_changed": false,
+      "files": 31
+    },
+    {
+      "number": 17,
+      "file": "0017-add-periodic-fsync-and-automatic-snapshots.patch",
+      "message": "Add periodic fsync and automatic snapshots",
+      "body": "LODESTONE_FSYNC=periodic acknowledges writes once they are in the operating system's page\ncache and fsyncs every LODESTONE_FSYNC_INTERVAL_MS: a crash of the process loses nothing, a\npower cut loses at most that interval. A collection is snapshotted once its log passes\nLODESTONE_SNAPSHOT_WAL_MB, which bounds restart time.",
+      "date": "8 October",
+      "month": "October",
+      "milestone": "",
+      "tree": "253f2bcb67c2ab1b47d71b4644e11944a37c7f46",
+      "changed": [
+        "crates/lodestone-server/src/config.rs",
+        "crates/lodestone-server/src/lib.rs"
+      ],
+      "rust": true,
+      "python_client": false,
+      "pyproject_changed": false,
+      "files": 31
+    },
+    {
+      "number": 18,
+      "file": "0018-test-that-acknowledged-writes-survive-hard-kills.patch",
+      "message": "Test that acknowledged writes survive hard kills",
+      "body": "Eight writers insert points while the server is killed and restarted three times; every\nwrite the server acknowledged must be there afterwards, with both fsync modes.",
+      "date": "10 October",
+      "month": "October",
+      "milestone": "",
+      "tree": "9a28a518f7c4ba621ee2971eda7fd64eff072ee1",
+      "changed": [
+        "crates/lodestone-server/tests/crash.rs"
+      ],
+      "rust": true,
+      "python_client": false,
+      "pyproject_changed": false,
+      "files": 32
+    },
+    {
+      "number": 19,
+      "file": "0019-fix-filter-errors-being-reported-as-invalid-json.patch",
+      "message": "Fix filter errors being reported as invalid JSON",
+      "body": "Filters are parsed while the request body is deserialised, so a bad filter was rejected by\nthe JSON extractor with 422 invalid_json and serde's position suffix. Report it as 400\ninvalid_filter with the filter's own message, like the other filter errors.",
+      "date": "14 October",
+      "month": "October",
+      "milestone": "",
+      "tree": "a2c9f989d79276e26beba00c42f6b8e1f0622adf",
+      "changed": [
+        "crates/lodestone-server/src/error.rs",
+        "crates/lodestone-server/tests/api.rs"
+      ],
+      "rust": true,
+      "python_client": false,
+      "pyproject_changed": false,
+      "files": 32
+    },
+    {
+      "number": 20,
+      "file": "0020-let-a-follower-read-the-log-and-snapshots-of-a-collection.patch",
+      "message": "Let a follower read the log and snapshots of a collection",
+      "body": "frames_after returns raw log frames after a sequence number, or Compacted when a snapshot\nalready replaced them. apply_frames writes the same frames to the follower's own log and\napplies them, skipping records it has and refusing gaps. install_snapshot starts over from\nthe leader's snapshot.",
+      "date": "15 October",
+      "month": "October",
+      "milestone": "",
+      "tree": "a4d6b602fb16d41547510962ee156f059af84a6b",
+      "changed": [
+        "crates/lodestone-core/src/engine.rs",
+        "crates/lodestone-core/src/error.rs",
+        "crates/lodestone-server/src/error.rs"
+      ],
+      "rust": true,
+      "python_client": false,
+      "pyproject_changed": false,
+      "files": 32
+    },
+    {
+      "number": 21,
+      "file": "0021-add-internal-endpoints-for-replication.patch",
+      "message": "Add internal endpoints for replication",
+      "body": "/internal/catalog lists collections with their settings; the wal and snapshot endpoints\nreturn binary bodies with the leader's sequence number in x-lodestone-seq. They sit behind\nthe API key like /v1.",
+      "date": "18 October",
+      "month": "October",
+      "milestone": "",
+      "tree": "7519bc5bb05eac7d6cadc4941d9018038bc0e3ed",
+      "changed": [
+        "crates/lodestone-server/src/api.rs",
+        "crates/lodestone-server/tests/api.rs"
+      ],
+      "rust": true,
+      "python_client": false,
+      "pyproject_changed": false,
+      "files": 32
+    },
+    {
+      "number": 22,
+      "file": "0022-add-read-only-followers-that-replicate-a-leader.patch",
+      "message": "Add read-only followers that replicate a leader",
+      "body": "LODESTONE_ROLE=follower with LODESTONE_LEADER_URL: the node mirrors the leader's catalog and\npulls each collection's log, falling back to a snapshot when the leader has compacted past\nit or was reset. Followers refuse writes with 409 read_only, report lag and errors in\n/metrics, and answer /readyz only after the first complete round.",
+      "date": "19 October",
+      "month": "October",
+      "milestone": "",
+      "tree": "75f4d39f614e5f1a5271e6eef7fe09589d1307b5",
+      "changed": [
+        "crates/lodestone-server/Cargo.toml",
+        "crates/lodestone-server/src/api.rs",
+        "crates/lodestone-server/src/config.rs",
+        "crates/lodestone-server/src/lib.rs",
+        "crates/lodestone-server/src/metrics.rs",
+        "crates/lodestone-server/src/replication.rs",
+        "crates/lodestone-server/tests/api.rs",
+        "crates/lodestone-server/tests/common/mod.rs",
+        "crates/lodestone-server/tests/replication.rs"
+      ],
+      "rust": true,
+      "python_client": false,
+      "pyproject_changed": false,
+      "files": 34
+    },
+    {
+      "number": 23,
+      "file": "0023-add-a-router-that-shards-collections-across-nodes.patch",
+      "message": "Add a router that shards collections across nodes",
+      "body": "LODESTONE_ROLE=router with LODESTONE_SHARDS: points go to a shard by a hash of their id,\nsearches fan out to all shards in parallel and the best k are merged. Hybrid search merges\nthe vector and keyword lists first and fuses them at the router. A shard that is down gives\n502, or 503 from /readyz.",
+      "date": "20 October",
+      "month": "October",
+      "milestone": "",
+      "tree": "8365a098d9bc38808b8916515c69544c2ceb075d",
+      "changed": [
+        "crates/lodestone-server/src/cluster.rs",
+        "crates/lodestone-server/src/config.rs",
+        "crates/lodestone-server/src/lib.rs",
+        "crates/lodestone-server/src/main.rs",
+        "crates/lodestone-server/tests/router.rs"
+      ],
+      "rust": true,
+      "python_client": false,
+      "pyproject_changed": false,
+      "files": 36
+    },
+    {
+      "number": 24,
+      "file": "0024-add-a-healthcheck-command-and-version.patch",
+      "message": "Add a healthcheck command and --version",
+      "body": "`lodestone healthcheck` asks the local server's /readyz over a plain TCP connection, so a\ncontainer image needs no curl for its health check.",
+      "date": "23 October",
+      "month": "October",
+      "milestone": "",
+      "tree": "9b4f01893f63c40de5c406bf537a5741d92752b2",
+      "changed": [
+        "crates/lodestone-server/src/main.rs"
+      ],
+      "rust": true,
+      "python_client": false,
+      "pyproject_changed": false,
+      "files": 36
+    },
+    {
+      "number": 25,
+      "file": "0025-add-a-dockerfile.patch",
+      "message": "Add a Dockerfile",
+      "body": "Two-stage build: a stripped release binary on debian slim, running as an unprivileged user\nwith /data as the data directory and the healthcheck command as HEALTHCHECK.",
+      "date": "24 October",
+      "month": "October",
+      "milestone": "",
+      "tree": "6a866d1aba6a215e1d91d114d4a89e76fe1f08ad",
+      "changed": [
+        ".dockerignore",
+        "Dockerfile"
+      ],
+      "rust": false,
+      "python_client": false,
+      "pyproject_changed": false,
+      "files": 38
+    },
+    {
+      "number": 26,
+      "file": "0026-add-a-compose-setup-with-replication-sharding-and-prometheus.patch",
+      "message": "Add a Compose setup with replication, sharding and Prometheus",
+      "body": "A leader with a follower by default; the sharded profile adds two shards behind a router.\nPrometheus scrapes every node.",
+      "date": "28 October",
+      "month": "October",
+      "milestone": "",
+      "tree": "40e4c78fdcc3dd658b1b6c967f62887019f6d6a7",
+      "changed": [
+        "compose.yaml",
+        "deploy/prometheus.yml"
+      ],
+      "rust": false,
+      "python_client": false,
+      "pyproject_changed": false,
+      "files": 40
+    },
+    {
+      "number": 27,
+      "file": "0027-add-ci.patch",
+      "message": "Add CI",
+      "body": "Formatting, clippy with warnings as errors and the test suite, plus a job that builds the\nDocker image and waits for it to report healthy.",
+      "date": "31 October",
+      "month": "October",
+      "milestone": "",
+      "tree": "cf8ef0d160d6a25b8c7e8fc7f0a14a3fcb6bd296",
+      "changed": [
+        ".github/workflows/ci.yml"
+      ],
+      "rust": false,
+      "python_client": false,
+      "pyproject_changed": false,
+      "files": 41
+    },
+    {
+      "number": 28,
+      "file": "0028-add-a-python-client.patch",
+      "message": "Add a Python client",
+      "body": "Typed client on httpx: collections, batched upserts, search, keyword and hybrid search,\nand helpers for building filters. Server errors raise LodestoneError with status and code.\nUnit tests use a mock transport; the live test runs when LODESTONE_TEST_URL is set.",
+      "date": "4 November",
+      "month": "November",
+      "milestone": "",
+      "tree": "32339d24d29efa64d665262fc079f93e6975a827",
+      "changed": [
+        ".gitignore",
+        "clients/python/README.md",
+        "clients/python/pyproject.toml",
+        "clients/python/src/lodestone_client/__init__.py",
+        "clients/python/src/lodestone_client/client.py",
+        "clients/python/src/lodestone_client/filters.py",
+        "clients/python/src/lodestone_client/py.typed",
+        "clients/python/src/lodestone_client/types.py",
+        "clients/python/tests/__init__.py",
+        "clients/python/tests/test_client.py",
+        "clients/python/tests/test_live.py"
+      ],
+      "rust": true,
+      "python_client": true,
+      "pyproject_changed": true,
+      "files": 51
+    },
+    {
+      "number": 29,
+      "file": "0029-add-an-asyncio-client.patch",
+      "message": "Add an asyncio client",
+      "body": "AsyncLodestone mirrors the synchronous client on httpx.AsyncClient, reusing its request\nbuilding and response parsing.",
+      "date": "6 November",
+      "month": "November",
+      "milestone": "",
+      "tree": "e941718cc7fadf21e4cb8055a98f7c835899fda3",
+      "changed": [
+        "clients/python/README.md",
+        "clients/python/pyproject.toml",
+        "clients/python/src/lodestone_client/__init__.py",
+        "clients/python/src/lodestone_client/client.py",
+        "clients/python/tests/test_client.py"
+      ],
+      "rust": true,
+      "python_client": true,
+      "pyproject_changed": true,
+      "files": 51
+    },
+    {
+      "number": 30,
+      "file": "0030-run-the-python-client-s-checks-in-ci-against-a-real-server.patch",
+      "message": "Run the Python client's checks in CI against a real server",
+      "body": "ruff, mypy, and the unit tests plus the live test against a freshly built server.",
+      "date": "7 November",
+      "month": "November",
+      "milestone": "",
+      "tree": "a9c7084a4b7321b52bd24b49192f2368b2448eee",
+      "changed": [
+        ".github/workflows/ci.yml"
+      ],
+      "rust": false,
+      "python_client": false,
+      "pyproject_changed": false,
+      "files": 51
+    },
+    {
+      "number": 31,
+      "file": "0031-add-an-http-load-test-to-the-benchmark-tool.patch",
+      "message": "Add an HTTP load test to the benchmark tool",
+      "body": "`lodestone-bench http` loads points through the REST API in batches, then runs concurrent\nsearch clients for a fixed time and reports requests per second and latency percentiles.",
+      "date": "8 November",
+      "month": "November",
+      "milestone": "",
+      "tree": "729a9e2beafc3808c9921a920bc110ee896def82",
+      "changed": [
+        "Cargo.lock",
+        "crates/lodestone-bench/Cargo.toml",
+        "crates/lodestone-bench/src/main.rs"
+      ],
+      "rust": true,
+      "python_client": false,
+      "pyproject_changed": false,
+      "files": 51
+    },
+    {
+      "number": 32,
+      "file": "0032-add-a-retrieval-augmented-generation-example.patch",
+      "message": "Add a retrieval-augmented generation example",
+      "body": "Ingests Markdown files as chunks with embeddings from any OpenAI-compatible endpoint (or a\nhashing embedder for trying it offline), retrieves with hybrid search and asks Claude to\nanswer from the retrieved chunks, with server-side fallbacks enabled.",
+      "date": "9 November",
+      "month": "November",
+      "milestone": "",
+      "tree": "35ce791a85a41abb570cc7541f7ba86e75490ec9",
+      "changed": [
+        "examples/rag/README.md",
+        "examples/rag/rag.py",
+        "examples/rag/requirements.txt"
+      ],
+      "rust": false,
+      "python_client": false,
+      "pyproject_changed": false,
+      "files": 54
+    },
+    {
+      "number": 33,
+      "file": "0033-document-the-architecture.patch",
+      "message": "Document the architecture",
+      "body": "How a collection is laid out in memory, how search, filtering and keyword search work, the\nwrite path and recovery, replication and sharding, and the current limits.",
+      "date": "11 November",
+      "month": "November",
+      "milestone": "",
+      "tree": "8dd91ee2c4710a1a442948618c0e6cb21c86ca42",
+      "changed": [
+        "docs/architecture.md"
+      ],
+      "rust": false,
+      "python_client": false,
+      "pyproject_changed": false,
+      "files": 55
+    },
+    {
+      "number": 34,
+      "file": "0034-document-the-rest-api.patch",
+      "message": "Document the REST API",
+      "body": "Every endpoint with its request and response bodies, filters and error codes.",
+      "date": "12 November",
+      "month": "November",
+      "milestone": "",
+      "tree": "593cf4278b1ab76654401769922dee64722f9fb4",
+      "changed": [
+        "docs/api.md"
+      ],
+      "rust": false,
+      "python_client": false,
+      "pyproject_changed": false,
+      "files": 56
+    },
+    {
+      "number": 35,
+      "file": "0035-document-operations.patch",
+      "message": "Document operations",
+      "body": "Configuration, durability choices, index parameters, backups, replication and sharding\nsetups, and the metrics to watch.",
+      "date": "17 November",
+      "month": "November",
+      "milestone": "",
+      "tree": "8dd0c6ecbd894c94ac1ecce20951a78e677c3b9c",
+      "changed": [
+        "docs/operations.md"
+      ],
+      "rust": false,
+      "python_client": false,
+      "pyproject_changed": false,
+      "files": 57
+    },
+    {
+      "number": 36,
+      "file": "0036-report-approximate-memory-per-collection.patch",
+      "message": "Report approximate memory per collection",
+      "body": "Collection info, /metrics and the ann benchmark now show an estimate of the memory held by\nvectors, graph links and ids, which is what grows with the number of points. Payload\ncontents and the keyword index are not counted.",
+      "date": "23 November",
+      "month": "November",
+      "milestone": "",
+      "tree": "1b547802ac5d5b4a6ec340794ebb93514a6c2752",
+      "changed": [
+        "crates/lodestone-bench/src/main.rs",
+        "crates/lodestone-core/src/collection.rs",
+        "crates/lodestone-core/src/hnsw.rs",
+        "crates/lodestone-core/src/vectors.rs",
+        "crates/lodestone-server/src/api.rs",
+        "crates/lodestone-server/src/metrics.rs",
+        "docs/api.md",
+        "docs/operations.md"
+      ],
+      "rust": true,
+      "python_client": false,
+      "pyproject_changed": false,
+      "files": 57
+    },
+    {
+      "number": 37,
+      "file": "0037-measure-multi-threaded-throughput-over-a-fixed-time.patch",
+      "message": "Measure multi-threaded throughput over a fixed time",
+      "body": "Three passes over a small query set mostly measured starting threads: with 100 queries the\n8-thread figure was barely above the single-thread one. Workers now cycle through the\nqueries from different offsets until --seconds have passed.",
+      "date": "26 November",
+      "month": "November",
+      "milestone": "",
+      "tree": "19f3a277e387ce442b5165dde7e206685ea92d52",
+      "changed": [
+        "crates/lodestone-bench/src/main.rs"
+      ],
+      "rust": true,
+      "python_client": false,
+      "pyproject_changed": false,
+      "files": 57
+    },
+    {
+      "number": 38,
+      "file": "0038-add-benchmark-results.patch",
+      "message": "Add benchmark results",
+      "body": "SIFT1M and synthetic data on a laptop CPU: recall, latency, throughput, build time and\nmemory, with the commands to reproduce them.",
+      "date": "1 December",
+      "month": "December",
+      "milestone": "",
+      "tree": "d81e9e499af76be8634daf42da6b6431d8afb4cb",
+      "changed": [
+        "docs/benchmarks.md"
+      ],
+      "rust": false,
+      "python_client": false,
+      "pyproject_changed": false,
+      "files": 58
+    },
+    {
+      "number": 39,
+      "file": "0039-write-the-readme.patch",
+      "message": "Write the README",
+      "body": "What Lodestone is, a quick start with Docker and curl, the feature list, benchmark\nsummary, and links to the documentation.",
+      "date": "11 December",
+      "month": "December",
+      "milestone": "",
+      "tree": "bc0dbf8cc87e69710867478906316e641567407b",
+      "changed": [
+        "README.md"
+      ],
+      "rust": false,
+      "python_client": false,
+      "pyproject_changed": false,
+      "files": 58
+    },
+    {
+      "number": 40,
+      "file": "0040-release-0-1-0.patch",
+      "message": "Release 0.1.0",
+      "body": "First release of the server, the benchmark tool and the Python client, with a changelog.",
+      "date": "14 December",
+      "month": "December",
+      "milestone": "v0.1.0",
+      "tree": "0dd497fba5879dc760e2171ee549b44cbd599754",
+      "changed": [
+        "CHANGELOG.md",
+        "Cargo.lock",
+        "Cargo.toml",
+        "clients/python/pyproject.toml",
+        "clients/python/src/lodestone_client/__init__.py"
+      ],
+      "rust": true,
+      "python_client": true,
+      "pyproject_changed": true,
+      "files": 59
+    }
+  ]
+}

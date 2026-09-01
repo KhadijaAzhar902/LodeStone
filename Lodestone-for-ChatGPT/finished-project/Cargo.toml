@@ -1,0 +1,36 @@
+[workspace]
+resolver = "3"
+members = ["crates/lodestone-core", "crates/lodestone-server", "crates/lodestone-bench"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+repository = "https://github.com/YOUR-NAME/lodestone"
+
+[workspace.dependencies]
+lodestone-core = { path = "crates/lodestone-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+crc32fast = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "net", "time", "sync"] }
+axum = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
+tempfile = "3"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+debug = "line-tables-only"
+
+# The tests build indexes of thousands of points; unoptimised code makes them slow.
+[profile.test]
+opt-level = 2

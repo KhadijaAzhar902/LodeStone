@@ -1,0 +1,86 @@
+Subject: [PATCH 0037/0040] Measure multi-threaded throughput over a fixed time
+
+Date: 26 November
+
+Three passes over a small query set mostly measured starting threads: with 100 queries the
+8-thread figure was barely above the single-thread one. Workers now cycle through the
+queries from different offsets until --seconds have passed.
+
+---
+ crates/lodestone-bench/src/main.rs | 42 +++++++++++++++++++++++++++++---------
+ 1 file changed, 32 insertions(+), 10 deletions(-)
+
+diff --git a/crates/lodestone-bench/src/main.rs b/crates/lodestone-bench/src/main.rs
+index 07462ea..83d242a 100644
+--- a/crates/lodestone-bench/src/main.rs
++++ b/crates/lodestone-bench/src/main.rs
+@@ -14,7 +14,7 @@ const USAGE: &str = "\
+ usage:
+   lodestone-bench ann  [--n 100000] [--dim 128] [--queries 1000] [--texmex PREFIX]
+                        [--metric l2|cosine|dot] [--m 16] [--ef-construction 200] [--k 10]
+-                       [--efs 16,32,64,128,256] [--threads N]
++                       [--efs 16,32,64,128,256] [--threads N] [--seconds 3]
+   lodestone-bench http --url http://127.0.0.1:7700 [--collection bench] [--dim 128] [--n 100000]
+                        [--concurrency 32] [--seconds 20] [--k 10] [--api-key KEY] [--skip-load]";
+ 
+@@ -67,6 +67,7 @@ fn ann(opts: &HashMap<String, String>) {
+     let n: usize = opt(opts, "n", 100_000);
+     let k: usize = opt(opts, "k", 10);
+     let threads: usize = opt(opts, "threads", std::thread::available_parallelism().map_or(4, |p| p.get()));
++    let seconds: f64 = opt(opts, "seconds", 3.0);
+     let metric = match opts.get("metric").map_or("l2", String::as_str) {
+         "l2" => Metric::L2,
+         "cosine" => Metric::Cosine,
+@@ -148,15 +149,10 @@ fn ann(opts: &HashMap<String, String>) {
+         }
+         let single_qps = ds.queries.len() as f64 / started.elapsed().as_secs_f64();
+         latencies.sort_by(f64::total_cmp);
+-        let started = Instant::now();
+-        let rounds = 3;
+-        for _ in 0..rounds {
+-            parallel_map(&ds.queries, threads, |q| {
+-                let r = SearchRequest { vector: q.clone(), k, ef: Some(ef), ..Default::default() };
+-                coll.search(&r).expect("search").len()
+-            });
+-        }
+-        let multi_qps = (ds.queries.len() * rounds) as f64 / started.elapsed().as_secs_f64();
++        let multi_qps = throughput(&ds.queries, threads, Duration::from_secs_f64(seconds), |q| {
++            let r = SearchRequest { vector: q.clone(), k, ef: Some(ef), ..Default::default() };
++            coll.search(&r).expect("search").len();
++        });
+         let recall = found as f64 / (truth.iter().map(Vec::len).sum::<usize>()) as f64;
+         println!(
+             "| {ef} | {recall:.4} | {single_qps:.0} | {:.3} | {:.3} | {multi_qps:.0} |",
+@@ -166,6 +162,32 @@ fn ann(opts: &HashMap<String, String>) {
+     }
+ }
+ 
++/// Queries per second with `threads` workers cycling through the queries until `duration` has passed.
++/// Each worker starts at a different offset so they do not all walk the same part of the graph.
++fn throughput<T: Sync>(queries: &[T], threads: usize, duration: Duration, f: impl Fn(&T) + Sync) -> f64 {
++    let stop = AtomicBool::new(false);
++    let done = AtomicU64::new(0);
++    let started = Instant::now();
++    std::thread::scope(|s| {
++        for w in 0..threads.max(1) {
++            let (stop, done, f) = (&stop, &done, &f);
++            s.spawn(move || {
++                let mut i = w * queries.len() / threads.max(1);
++                let mut count = 0u64;
++                while !stop.load(Ordering::Relaxed) {
++                    f(&queries[i % queries.len()]);
++                    i += 1;
++                    count += 1;
++                }
++                done.fetch_add(count, Ordering::Relaxed);
++            });
++        }
++        std::thread::sleep(duration);
++        stop.store(true, Ordering::Relaxed);
++    });
++    done.load(Ordering::Relaxed) as f64 / started.elapsed().as_secs_f64()
++}
++
+ fn parallel_map<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+     let chunk = items.len().div_ceil(threads.max(1)).max(1);
+     std::thread::scope(|s| {

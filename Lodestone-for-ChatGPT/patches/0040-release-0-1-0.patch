@@ -1,0 +1,102 @@
+Subject: [PATCH 0040/0040] Release 0.1.0
+
+Date: 14 December
+
+First release of the server, the benchmark tool and the Python client, with a changelog.
+
+---
+ CHANGELOG.md                                    | 15 +++++++++++++++
+ Cargo.lock                                      |  6 +++---
+ Cargo.toml                                      |  2 +-
+ clients/python/pyproject.toml                   |  2 +-
+ clients/python/src/lodestone_client/__init__.py |  2 +-
+ 5 files changed, 21 insertions(+), 6 deletions(-)
+
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+new file mode 100644
+index 0000000..202ffc9
+--- /dev/null
++++ b/CHANGELOG.md
+@@ -0,0 +1,15 @@
++# Changelog
++
++## 0.1.0
++
++First release.
++
++* HNSW index with cosine, dot product and L2 distance, exact search for checking recall.
++* Payload filters (`must`, `should`, `must_not`; match, any, range, exists, has_id) applied
++  during graph search; very selective filters scan the matching points exactly.
++* BM25 keyword search and hybrid search with reciprocal rank fusion.
++* Write-ahead log with checksummed frames, snapshots, log compaction and `optimize`.
++* REST API with an optional API key, Prometheus metrics and health checks.
++* Followers that copy a leader's log; a router that shards collections by point id.
++* Python client (sync and asyncio), a RAG example, Docker image and Compose setup.
++* Benchmarks on SIFT1M and synthetic data in [docs/benchmarks.md](docs/benchmarks.md).
+diff --git a/Cargo.lock b/Cargo.lock
+index dca10ce..8bc0b66 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -430,7 +430,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
+ 
+ [[package]]
+ name = "lodestone-bench"
+-version = "0.1.0-dev"
++version = "0.1.0"
+ dependencies = [
+  "lodestone-core",
+  "reqwest",
+@@ -440,7 +440,7 @@ dependencies = [
+ 
+ [[package]]
+ name = "lodestone-core"
+-version = "0.1.0-dev"
++version = "0.1.0"
+ dependencies = [
+  "crc32fast",
+  "serde",
+@@ -452,7 +452,7 @@ dependencies = [
+ 
+ [[package]]
+ name = "lodestone-server"
+-version = "0.1.0-dev"
++version = "0.1.0"
+ dependencies = [
+  "axum",
+  "lodestone-core",
+diff --git a/Cargo.toml b/Cargo.toml
+index 84d58a2..80da1a4 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -3,7 +3,7 @@ resolver = "3"
+ members = ["crates/lodestone-core", "crates/lodestone-server", "crates/lodestone-bench"]
+ 
+ [workspace.package]
+-version = "0.1.0-dev"
++version = "0.1.0"
+ edition = "2024"
+ rust-version = "1.85"
+ license = "MIT"
+diff --git a/clients/python/pyproject.toml b/clients/python/pyproject.toml
+index ee1aed4..37c3e7d 100644
+--- a/clients/python/pyproject.toml
++++ b/clients/python/pyproject.toml
+@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
+ 
+ [project]
+ name = "lodestone-client"
+-version = "0.1.0.dev0"
++version = "0.1.0"
+ description = "Python client for the Lodestone vector search engine"
+ readme = "README.md"
+ license = "MIT"
+diff --git a/clients/python/src/lodestone_client/__init__.py b/clients/python/src/lodestone_client/__init__.py
+index eac9f78..1561493 100644
+--- a/clients/python/src/lodestone_client/__init__.py
++++ b/clients/python/src/lodestone_client/__init__.py
+@@ -5,4 +5,4 @@ from lodestone_client.client import AsyncLodestone, Lodestone
+ from lodestone_client.types import CollectionInfo, Hit, LodestoneError, Point
+ 
+ __all__ = ["AsyncLodestone", "CollectionInfo", "Hit", "Lodestone", "LodestoneError", "Point", "filters"]
+-__version__ = "0.1.0.dev0"
++__version__ = "0.1.0"

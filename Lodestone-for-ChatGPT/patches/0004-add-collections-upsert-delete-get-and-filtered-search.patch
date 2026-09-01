@@ -1,0 +1,497 @@
+Subject: [PATCH 0004/0040] Add collections: upsert, delete, get and filtered search
+
+Date: 4 September
+
+A collection keeps vectors, ids, payloads and the graph together. Updates and deletes mark
+the old entry as deleted; searches skip deleted entries and apply the filter while walking
+the graph. exact: true compares against every point, for checking recall.
+
+---
+ crates/lodestone-core/src/bitset.rs     |  52 +++++
+ crates/lodestone-core/src/collection.rs | 399 ++++++++++++++++++++++++++++++++
+ crates/lodestone-core/src/lib.rs        |   3 +
+ 3 files changed, 454 insertions(+)
+
+diff --git a/crates/lodestone-core/src/bitset.rs b/crates/lodestone-core/src/bitset.rs
+new file mode 100644
+index 0000000..6129e8f
+--- /dev/null
++++ b/crates/lodestone-core/src/bitset.rs
+@@ -0,0 +1,52 @@
++/// A growable set of small integers, used for deleted points and filter matches.
++#[derive(Debug, Clone, Default, PartialEq, Eq)]
++pub struct BitSet {
++    words: Vec<u64>,
++}
++
++impl BitSet {
++    pub fn new() -> Self {
++        Self::default()
++    }
++
++    #[inline]
++    pub fn contains(&self, i: u32) -> bool {
++        let (w, b) = (i as usize / 64, i % 64);
++        self.words.get(w).is_some_and(|word| word & (1 << b) != 0)
++    }
++
++    /// Adds `i`; returns `true` if it was not there before.
++    pub fn insert(&mut self, i: u32) -> bool {
++        let (w, b) = (i as usize / 64, i % 64);
++        if w >= self.words.len() {
++            self.words.resize(w + 1, 0);
++        }
++        let was = self.words[w] & (1 << b) != 0;
++        self.words[w] |= 1 << b;
++        !was
++    }
++
++    pub fn len(&self) -> usize {
++        self.words.iter().map(|w| w.count_ones() as usize).sum()
++    }
++
++    pub fn is_empty(&self) -> bool {
++        self.words.iter().all(|w| *w == 0)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn insert_and_contains() {
++        let mut s = BitSet::new();
++        assert!(!s.contains(1000));
++        assert!(s.insert(1000));
++        assert!(!s.insert(1000));
++        assert!(s.insert(0) && s.insert(63) && s.insert(64));
++        assert!(s.contains(1000) && s.contains(63) && s.contains(64) && !s.contains(65));
++        assert_eq!(s.len(), 4);
++    }
++}
+diff --git a/crates/lodestone-core/src/collection.rs b/crates/lodestone-core/src/collection.rs
+new file mode 100644
+index 0000000..85a4531
+--- /dev/null
++++ b/crates/lodestone-core/src/collection.rs
+@@ -0,0 +1,399 @@
++//! One collection in memory: vectors, ids, payloads, the HNSW graph and the keyword index.
++
++use std::collections::{BinaryHeap, HashMap};
++
++use serde::{Deserialize, Serialize};
++use serde_json::{Map, Value};
++
++use crate::bitset::BitSet;
++use crate::distance::Metric;
++use crate::error::{Error, Result};
++use crate::filter::Filter;
++use crate::hnsw::{Hnsw, HnswParams, Neighbor};
++use crate::vectors::Vectors;
++
++pub const MAX_DIM: usize = 4096;
++pub const MAX_K: usize = 1000;
++pub const DEFAULT_EF: usize = 128;
++const MAX_PAYLOAD_BYTES: usize = 1 << 20;
++
++pub type Payload = Map<String, Value>;
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub struct CollectionConfig {
++    pub dim: usize,
++    pub metric: Metric,
++    #[serde(default)]
++    pub hnsw: HnswParams,
++}
++
++impl CollectionConfig {
++    pub fn validate(&self) -> Result<()> {
++        if !(1..=MAX_DIM).contains(&self.dim) {
++            return Err(Error::Invalid(format!("dim must be between 1 and {MAX_DIM}, got {}", self.dim)));
++        }
++        self.hnsw.validate().map_err(Error::Invalid)?;
++        Ok(())
++    }
++}
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub struct Point {
++    pub id: u64,
++    pub vector: Vec<f32>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub payload: Option<Payload>,
++}
++
++#[derive(Debug, Clone, Default, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub struct SearchRequest {
++    pub vector: Vec<f32>,
++    #[serde(default = "default_k")]
++    pub k: usize,
++    /// Candidate list size; higher is slower and more accurate. Defaults to 128.
++    #[serde(default)]
++    pub ef: Option<usize>,
++    #[serde(default)]
++    pub filter: Option<Filter>,
++    /// Compare with every point instead of using the index (exact, slow; for checking recall).
++    #[serde(default)]
++    pub exact: bool,
++    #[serde(default)]
++    pub with_payload: bool,
++    #[serde(default)]
++    pub with_vector: bool,
++}
++
++fn default_k() -> usize {
++    10
++}
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct Hit {
++    pub id: u64,
++    pub score: f32,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub payload: Option<Payload>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub vector: Option<Vec<f32>>,
++}
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct CollectionInfo {
++    pub points: usize,
++    /// Old versions of updated or deleted points still held until the next optimize.
++    pub deleted: usize,
++    pub config: CollectionConfig,
++}
++
++#[derive(Debug)]
++pub struct Collection {
++    config: CollectionConfig,
++    vectors: Vectors,
++    ids: Vec<u64>,
++    offsets: HashMap<u64, u32>,
++    payloads: Vec<Option<Payload>>,
++    deleted: BitSet,
++    index: Hnsw,
++}
++
++fn check_k(k: usize) -> Result<()> {
++    if (1..=MAX_K).contains(&k) {
++        Ok(())
++    } else {
++        Err(Error::Invalid(format!("k must be between 1 and {MAX_K}, got {k}")))
++    }
++}
++
++impl Collection {
++    pub fn new(config: CollectionConfig) -> Self {
++        Self {
++            vectors: Vectors::new(config.dim),
++            ids: Vec::new(),
++            offsets: HashMap::new(),
++            payloads: Vec::new(),
++            deleted: BitSet::new(),
++            index: Hnsw::new(config.hnsw, config.metric),
++            config,
++        }
++    }
++
++    pub fn config(&self) -> &CollectionConfig {
++        &self.config
++    }
++
++    pub fn len(&self) -> usize {
++        self.offsets.len()
++    }
++
++    pub fn is_empty(&self) -> bool {
++        self.offsets.is_empty()
++    }
++
++    pub fn info(&self) -> CollectionInfo {
++        CollectionInfo {
++            points: self.offsets.len(),
++            deleted: self.deleted.len(),
++            config: self.config.clone(),
++        }
++    }
++
++    fn check_vector(&self, id: u64, v: &[f32]) -> Result<()> {
++        if v.len() != self.config.dim {
++            return Err(Error::Dimension { expected: self.config.dim, got: v.len() });
++        }
++        if v.iter().any(|x| !x.is_finite()) {
++            return Err(Error::NonFinite { id });
++        }
++        if self.config.metric == Metric::Cosine && v.iter().all(|x| *x == 0.0) {
++            return Err(Error::ZeroVector { id });
++        }
++        Ok(())
++    }
++
++    /// Validates a batch without changing anything, so a batch is applied completely or not at all.
++    pub fn check(&self, points: &[Point]) -> Result<()> {
++        for p in points {
++            self.check_vector(p.id, &p.vector)?;
++            if let Some(payload) = &p.payload {
++                let size = serde_json::to_vec(payload)?.len();
++                if size > MAX_PAYLOAD_BYTES {
++                    return Err(Error::Invalid(format!(
++                        "payload of point {} is {size} bytes; the limit is {MAX_PAYLOAD_BYTES}",
++                        p.id
++                    )));
++                }
++            }
++        }
++        Ok(())
++    }
++
++    fn remove_offset(&mut self, offset: u32) {
++        self.deleted.insert(offset);
++        self.payloads[offset as usize] = None;
++    }
++
++    /// Inserts or replaces points. Call [`Collection::check`] first; this assumes valid input.
++    pub fn apply_upsert(&mut self, points: &[Point]) {
++        let mut v = Vec::with_capacity(self.config.dim);
++        for p in points {
++            if let Some(old) = self.offsets.get(&p.id).copied() {
++                self.remove_offset(old);
++            }
++            v.clear();
++            v.extend_from_slice(&p.vector);
++            let prepared = self.config.metric.prepare(&mut v);
++            debug_assert!(prepared, "apply_upsert called with an unchecked vector");
++            let offset = self.vectors.push(&v);
++            self.ids.push(p.id);
++            self.payloads.push(p.payload.clone());
++            self.offsets.insert(p.id, offset);
++            self.index.insert(&self.vectors, offset);
++        }
++    }
++
++    /// Deletes points; returns how many existed.
++    pub fn apply_delete(&mut self, ids: &[u64]) -> usize {
++        let mut n = 0;
++        for id in ids {
++            if let Some(offset) = self.offsets.remove(id) {
++                self.remove_offset(offset);
++                n += 1;
++            }
++        }
++        n
++    }
++
++    pub fn get(&self, id: u64) -> Option<Point> {
++        let offset = *self.offsets.get(&id)?;
++        Some(Point {
++            id,
++            vector: self.vectors.get(offset).to_vec(),
++            payload: self.payloads[offset as usize].clone(),
++        })
++    }
++
++    fn hit(&self, n: Neighbor, score: f32, with_payload: bool, with_vector: bool) -> Hit {
++        Hit {
++            id: self.ids[n.id as usize],
++            score,
++            payload: if with_payload { self.payloads[n.id as usize].clone() } else { None },
++            vector: with_vector.then(|| self.vectors.get(n.id).to_vec()),
++        }
++    }
++
++    fn prepare_query(&self, vector: &[f32]) -> Result<Vec<f32>> {
++        if vector.len() != self.config.dim {
++            return Err(Error::Dimension { expected: self.config.dim, got: vector.len() });
++        }
++        if vector.iter().any(|x| !x.is_finite()) {
++            return Err(Error::Invalid("query vector contains a value that is not a finite number".into()));
++        }
++        let mut q = vector.to_vec();
++        if !self.config.metric.prepare(&mut q) {
++            return Err(Error::Invalid(
++                "query vector is all zeros and cannot be used with cosine distance".into(),
++            ));
++        }
++        Ok(q)
++    }
++
++    fn matches(&self, offset: u32, filter: Option<&Filter>) -> bool {
++        !self.deleted.contains(offset)
++            && filter
++                .is_none_or(|f| f.matches(self.ids[offset as usize], self.payloads[offset as usize].as_ref()))
++    }
++
++    fn exact_scan(&self, q: &[f32], k: usize, filter: Option<&Filter>) -> Vec<Neighbor> {
++        let mut heap: BinaryHeap<Neighbor> = BinaryHeap::with_capacity(k + 1);
++        for o in 0..self.ids.len() as u32 {
++            if !self.matches(o, filter) {
++                continue;
++            }
++            let n = Neighbor { distance: self.config.metric.distance(q, self.vectors.get(o)), id: o };
++            if heap.len() < k {
++                heap.push(n);
++            } else if heap.peek().is_some_and(|w| n < *w) {
++                heap.pop();
++                heap.push(n);
++            }
++        }
++        heap.into_sorted_vec()
++    }
++
++    fn nearest(&self, q: &[f32], k: usize, ef: usize, filter: Option<&Filter>, exact: bool) -> Vec<Neighbor> {
++        if exact {
++            return self.exact_scan(q, k, filter);
++        }
++        match filter.filter(|f| !f.is_empty()) {
++            None if self.deleted.is_empty() => self.index.search(&self.vectors, q, k, ef, None),
++            None => self.index.search(&self.vectors, q, k, ef, Some(&|o| !self.deleted.contains(o))),
++            Some(f) => self.index.search(&self.vectors, q, k, ef, Some(&|o| self.matches(o, Some(f)))),
++        }
++    }
++
++    pub fn search(&self, req: &SearchRequest) -> Result<Vec<Hit>> {
++        check_k(req.k)?;
++        let q = self.prepare_query(&req.vector)?;
++        let ef = req.ef.unwrap_or(DEFAULT_EF).clamp(req.k, 4096);
++        let metric = self.config.metric;
++        Ok(self
++            .nearest(&q, req.k, ef, req.filter.as_ref(), req.exact)
++            .into_iter()
++            .map(|n| self.hit(n, metric.score(n.distance), req.with_payload, req.with_vector))
++            .collect())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use serde_json::json;
++
++    pub(crate) fn config(dim: usize, metric: Metric) -> CollectionConfig {
++        CollectionConfig { dim, metric, hnsw: HnswParams { m: 12, ef_construction: 80 } }
++    }
++
++    fn point(id: u64, vector: Vec<f32>, payload: Value) -> Point {
++        Point { id, vector, payload: payload.as_object().cloned() }
++    }
++
++    /// 1000 points on a 2-D circle, payload with the angle's quadrant and a text label.
++    fn circle(n: u64) -> Collection {
++        let mut c = Collection::new(config(2, Metric::Cosine));
++        let points: Vec<Point> = (0..n)
++            .map(|i| {
++                let a = i as f32 / n as f32 * std::f32::consts::TAU;
++                let quadrant = (i * 4 / n) as i64;
++                point(
++                    i,
++                    vec![a.cos(), a.sin()],
++                    json!({"quadrant": quadrant, "text": format!("point number {i}")}),
++                )
++            })
++            .collect();
++        c.check(&points).unwrap();
++        c.apply_upsert(&points);
++        c
++    }
++
++    fn req(vector: Vec<f32>, k: usize) -> SearchRequest {
++        SearchRequest { vector, k, ..Default::default() }
++    }
++
++    #[test]
++    fn finds_neighbours_on_the_circle() {
++        let c = circle(1000);
++        let hits = c.search(&req(vec![1.0, 0.0], 3)).unwrap();
++        let ids: Vec<u64> = hits.iter().map(|h| h.id).collect();
++        assert_eq!(ids[0], 0);
++        assert!(ids.contains(&1) && ids.contains(&999));
++        assert!((hits[0].score - 1.0).abs() < 1e-5);
++    }
++
++    #[test]
++    fn index_and_exact_agree() {
++        let c = circle(1000);
++        for angle in [0.3f32, 1.9, 4.4] {
++            let mut r = req(vec![angle.cos(), angle.sin()], 10);
++            let approx: Vec<u64> = c.search(&r).unwrap().iter().map(|h| h.id).collect();
++            r.exact = true;
++            let exact: Vec<u64> = c.search(&r).unwrap().iter().map(|h| h.id).collect();
++            assert_eq!(approx, exact);
++        }
++    }
++
++    #[test]
++    fn upsert_replaces_and_delete_removes() {
++        let mut c = circle(100);
++        // Between points 49 and 50, closer to the query than either.
++        let moved = point(0, vec![-1.0, 0.02], json!({"text": "moved"}));
++        c.apply_upsert(&[moved]);
++        assert_eq!(c.len(), 100);
++        assert_eq!(c.info().deleted, 1);
++        let top = &c.search(&req(vec![-1.0, 0.02], 1)).unwrap()[0];
++        assert_eq!(top.id, 0);
++        assert_eq!(c.apply_delete(&[0, 0, 12345]), 1);
++        assert!(c.get(0).is_none());
++        assert!(c.search(&req(vec![-1.0, 0.0], 100)).unwrap().iter().all(|h| h.id != 0));
++        assert_eq!(c.search(&req(vec![-1.0, 0.0], 1000)).unwrap().len(), 99);
++    }
++
++    #[test]
++    fn filtered_search_matches_exact_results() {
++        let c = circle(2000);
++        // Broad filter (a quarter of points): graph search.
++        let f: Filter = serde_json::from_value(json!({"must": [{"key": "quadrant", "match": 2}]})).unwrap();
++        let mut r = req(vec![1.0, 0.0], 5);
++        r.filter = Some(f);
++        r.with_payload = true;
++        let hits = c.search(&r).unwrap();
++        assert_eq!(hits.len(), 5);
++        assert!(hits.iter().all(|h| h.payload.as_ref().unwrap()["quadrant"] == 2));
++        // The quadrant-2 points closest to angle 0 are those nearest angle pi/2 (ids just above 1000)
++        // or 3pi/2: whichever the index returns must equal the exact answer.
++        let approx: Vec<u64> = hits.iter().map(|h| h.id).collect();
++        r.exact = true;
++        let exact: Vec<u64> = c.search(&r).unwrap().iter().map(|h| h.id).collect();
++        assert_eq!(approx, exact);
++    }
++
++    #[test]
++    fn rejects_bad_input() {
++        let c = circle(10);
++        assert!(matches!(c.check(&[point(1, vec![1.0], json!({}))]), Err(Error::Dimension { .. })));
++        assert!(matches!(
++            c.check(&[point(1, vec![f32::NAN, 1.0], json!({}))]),
++            Err(Error::NonFinite { id: 1 })
++        ));
++        assert!(matches!(c.check(&[point(2, vec![0.0, 0.0], json!({}))]), Err(Error::ZeroVector { id: 2 })));
++        assert!(c.search(&req(vec![0.0, 0.0], 1)).is_err());
++        assert!(c.search(&req(vec![1.0, 0.0], 0)).is_err());
++        assert!(c.search(&req(vec![1.0, 0.0], MAX_K + 1)).is_err());
++        let big = json!({"blob": "x".repeat(MAX_PAYLOAD_BYTES)});
++        assert!(c.check(&[point(3, vec![1.0, 0.0], big)]).is_err());
++    }
++}
+diff --git a/crates/lodestone-core/src/lib.rs b/crates/lodestone-core/src/lib.rs
+index b69a839..4dfaa0a 100644
+--- a/crates/lodestone-core/src/lib.rs
++++ b/crates/lodestone-core/src/lib.rs
+@@ -1,12 +1,15 @@
+ //! Lodestone's engine: vector storage, an HNSW index, payload filters, BM25 keyword search,
+ //! and durability through a write-ahead log and snapshots.
+ 
++pub mod bitset;
++pub mod collection;
+ pub mod distance;
+ pub mod error;
+ pub mod filter;
+ pub mod hnsw;
+ pub mod vectors;
+ 
++pub use collection::{Collection, CollectionConfig, CollectionInfo, Hit, Payload, Point, SearchRequest};
+ pub use distance::Metric;
+ pub use error::{Error, Result};
+ pub use filter::Filter;

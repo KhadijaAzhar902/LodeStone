@@ -1,0 +1,119 @@
+Subject: [PATCH 0012/0040] Add optimize: rebuild the index without deleted entries
+
+Date: 26 September
+
+Updates and deletes leave old entries in the graph. optimize builds a fresh index from the
+live points while searches and writes go on, replays the writes made in the meantime from
+the log, swaps the index in and writes a snapshot.
+
+---
+ crates/lodestone-core/src/collection.rs | 25 ++++++++++++++++++
+ crates/lodestone-core/src/engine.rs     | 47 +++++++++++++++++++++++++++++++++
+ 2 files changed, 72 insertions(+)
+
+diff --git a/crates/lodestone-core/src/collection.rs b/crates/lodestone-core/src/collection.rs
+index 9a5dd32..22134d1 100644
+--- a/crates/lodestone-core/src/collection.rs
++++ b/crates/lodestone-core/src/collection.rs
+@@ -269,6 +269,18 @@ impl Collection {
+         })
+     }
+ 
++    /// All live points in storage order, for rebuilding the collection.
++    pub fn live_points(&self) -> Vec<Point> {
++        (0..self.ids.len() as u32)
++            .filter(|o| !self.deleted.contains(*o))
++            .map(|o| Point {
++                id: self.ids[o as usize],
++                vector: self.vectors.get(o).to_vec(),
++                payload: self.payloads[o as usize].clone(),
++            })
++            .collect()
++    }
++
+     fn hit(&self, n: Neighbor, score: f32, with_payload: bool, with_vector: bool) -> Hit {
+         Hit {
+             id: self.ids[n.id as usize],
+@@ -659,4 +671,17 @@ mod tests {
+         buf[mid] ^= 1;
+         assert!(Collection::read_snapshot(buf.as_slice(), c.config.clone()).is_err());
+     }
++
++    #[test]
++    fn live_points_rebuild_an_equivalent_collection() {
++        let mut c = circle(300);
++        c.apply_delete(&[1, 2, 3]);
++        let mut fresh = Collection::new(c.config.clone());
++        fresh.apply_upsert(&c.live_points());
++        assert_eq!(fresh.len(), 297);
++        assert_eq!(fresh.info().deleted, 0);
++        let r = SearchRequest { exact: true, ..req(vec![1.0, 0.1], 10) };
++        let ids = |c: &Collection| c.search(&r).unwrap().iter().map(|h| h.id).collect::<Vec<_>>();
++        assert_eq!(ids(&fresh), ids(&c));
++    }
+ }
+diff --git a/crates/lodestone-core/src/engine.rs b/crates/lodestone-core/src/engine.rs
+index 26de9b9..85ae7fe 100644
+--- a/crates/lodestone-core/src/engine.rs
++++ b/crates/lodestone-core/src/engine.rs
+@@ -251,6 +251,34 @@ impl Durable {
+         tracing::info!(collection = %self.name, seq, ms = started.elapsed().as_millis() as u64, "snapshot written");
+         Ok(seq)
+     }
++
++    /// Rebuilds the index without the old versions of updated and deleted points. Searches and
++    /// writes continue while the new index is built; writes made meanwhile are replayed onto it.
++    pub fn optimize(&self) -> Result<CollectionInfo> {
++        let _guard = self.maintenance.lock().unwrap_or_else(|e| e.into_inner());
++        let started = Instant::now();
++        let (points, config, from_seq) = {
++            let st = self.read();
++            (st.coll.live_points(), st.coll.config().clone(), st.seq)
++        };
++        let mut fresh = Collection::new(config);
++        for chunk in points.chunks(1024) {
++            fresh.apply_upsert(chunk);
++        }
++        drop(points);
++        let info = {
++            let mut st = self.write();
++            let (records, _, _) = wal::decode_frames(&st.wal.frames_after(from_seq, usize::MAX)?);
++            for (rec, _) in &records {
++                apply(&mut fresh, &rec.op);
++            }
++            st.coll = fresh;
++            st.coll.info()
++        };
++        tracing::info!(collection = %self.name, points = info.points, ms = started.elapsed().as_millis() as u64, "optimized");
++        self.snapshot_locked()?;
++        Ok(info)
++    }
+ }
+ 
+ fn apply(coll: &mut Collection, op: &Op) {
+@@ -425,6 +453,25 @@ mod tests {
+         e.sync_all().unwrap();
+     }
+ 
++    #[test]
++    fn optimize_drops_old_versions_and_keeps_results() {
++        let dir = tempfile::tempdir().unwrap();
++        let e = Engine::open(dir.path(), EngineOptions::default()).unwrap();
++        let c = e.create("a", config()).unwrap();
++        c.upsert(pts(0..100)).unwrap();
++        c.upsert(pts(0..50)).unwrap(); // update half
++        c.delete((90..100).collect()).unwrap();
++        assert_eq!(c.info().info.deleted, 60);
++        let before = top(&c, [20.0, 6.0, 1.0]);
++        let info = c.optimize().unwrap();
++        assert_eq!((info.points, info.deleted), (90, 0));
++        assert_eq!(top(&c, [20.0, 6.0, 1.0]), before);
++        drop(c);
++        drop(e);
++        let e = Engine::open(dir.path(), EngineOptions::default()).unwrap();
++        assert_eq!(e.get("a").unwrap().info().info.points, 90);
++    }
++
+     #[test]
+     fn catalog_rules() {
+         let dir = tempfile::tempdir().unwrap();

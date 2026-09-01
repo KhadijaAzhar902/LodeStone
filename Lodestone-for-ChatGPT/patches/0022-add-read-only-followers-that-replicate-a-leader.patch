@@ -1,0 +1,671 @@
+Subject: [PATCH 0022/0040] Add read-only followers that replicate a leader
+
+Date: 19 October
+
+LODESTONE_ROLE=follower with LODESTONE_LEADER_URL: the node mirrors the leader's catalog and
+pulls each collection's log, falling back to a snapshot when the leader has compacted past
+it or was reset. Followers refuse writes with 409 read_only, report lag and errors in
+/metrics, and answer /readyz only after the first complete round.
+
+---
+ crates/lodestone-server/Cargo.toml           |   2 +-
+ crates/lodestone-server/src/api.rs           |  35 +++++-
+ crates/lodestone-server/src/config.rs        |  43 +++++++
+ crates/lodestone-server/src/lib.rs           |  18 ++-
+ crates/lodestone-server/src/metrics.rs       |  32 +++++-
+ crates/lodestone-server/src/replication.rs   | 160 +++++++++++++++++++++++++++
+ crates/lodestone-server/tests/api.rs         |   1 +
+ crates/lodestone-server/tests/common/mod.rs  |  13 +++
+ crates/lodestone-server/tests/replication.rs |  85 ++++++++++++++
+ 9 files changed, 382 insertions(+), 7 deletions(-)
+
+diff --git a/crates/lodestone-server/Cargo.toml b/crates/lodestone-server/Cargo.toml
+index 9b9d10a..6e376ae 100644
+--- a/crates/lodestone-server/Cargo.toml
++++ b/crates/lodestone-server/Cargo.toml
+@@ -19,9 +19,9 @@ tokio.workspace = true
+ axum.workspace = true
+ tracing.workspace = true
+ tracing-subscriber.workspace = true
++reqwest.workspace = true
+ 
+ [dev-dependencies]
+-reqwest.workspace = true
+ tempfile.workspace = true
+ 
+ [lints]
+diff --git a/crates/lodestone-server/src/api.rs b/crates/lodestone-server/src/api.rs
+index e511daf..8dac927 100644
+--- a/crates/lodestone-server/src/api.rs
++++ b/crates/lodestone-server/src/api.rs
+@@ -1,6 +1,7 @@
+ //! REST API of a leader or follower node.
+ 
+ use std::sync::Arc;
++use std::sync::atomic::{AtomicBool, Ordering};
+ use std::time::Instant;
+ 
+ use axum::body::Bytes;
+@@ -29,6 +30,23 @@ pub struct AppState {
+     pub engine: Arc<Engine>,
+     pub metrics: Metrics,
+     pub api_key: Option<String>,
++    /// Set for a follower: the leader it copies.
++    pub leader: Option<String>,
++    /// False for a follower until its first complete replication round.
++    pub ready: AtomicBool,
++}
++
++impl AppState {
++    fn writable(&self) -> Result<(), ApiError> {
++        match &self.leader {
++            None => Ok(()),
++            Some(leader) => Err(ApiError::new(
++                StatusCode::CONFLICT,
++                "read_only",
++                format!("this node is a read-only follower; send writes to the leader at {leader}"),
++            )),
++        }
++    }
+ }
+ 
+ type Shared = State<Arc<AppState>>;
+@@ -61,6 +79,7 @@ pub fn router(state: Arc<AppState>, max_body_bytes: usize) -> Router {
+         .route_layer(middleware::from_fn_with_state(state.clone(), require_key));
+     Router::new()
+         .route("/healthz", get(|| async { "ok" }))
++        .route("/readyz", get(readyz))
+         .route("/metrics", get(metrics))
+         .merge(v1)
+         .route_layer(middleware::from_fn_with_state(state.clone(), track))
+@@ -98,6 +117,15 @@ async fn require_key(State(s): Shared, req: Request, next: Next) -> Response {
+     next.run(req).await
+ }
+ 
++async fn readyz(State(s): Shared) -> Response {
++    let role = if s.leader.is_some() { "follower" } else { "leader" };
++    if s.ready.load(Ordering::Acquire) {
++        Json(json!({ "ready": true, "role": role })).into_response()
++    } else {
++        (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "ready": false, "role": role }))).into_response()
++    }
++}
++
+ async fn metrics(State(s): Shared) -> Response {
+     let gauges: Vec<CollectionGauges> = s
+         .engine
+@@ -114,7 +142,7 @@ async fn metrics(State(s): Shared) -> Response {
+             }
+         })
+         .collect();
+-    let body = s.metrics.render(&gauges);
++    let body = s.metrics.render(&gauges, s.leader.is_some());
+     ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], body).into_response()
+ }
+ 
+@@ -136,6 +164,7 @@ async fn create_collection(
+     Path(name): Path<String>,
+     JsonBody(config): JsonBody<CollectionConfig>,
+ ) -> Result<(StatusCode, Json<Value>), ApiError> {
++    s.writable()?;
+     let engine = s.engine.clone();
+     let n = name.clone();
+     let c = blocking(move || engine.create(&n, config)).await?;
+@@ -150,6 +179,7 @@ async fn collection_info(State(s): Shared, Path(name): Path<String>) -> Result<J
+ }
+ 
+ async fn drop_collection(State(s): Shared, Path(name): Path<String>) -> Result<Json<Value>, ApiError> {
++    s.writable()?;
+     let engine = s.engine.clone();
+     let n = name.clone();
+     if blocking(move || engine.drop_collection(&n)).await? {
+@@ -170,6 +200,7 @@ async fn upsert(
+     Path(name): Path<String>,
+     JsonBody(body): JsonBody<UpsertBody>,
+ ) -> Result<Json<Value>, ApiError> {
++    s.writable()?;
+     if body.points.len() > MAX_BATCH {
+         return Err(ApiError::bad_request(format!(
+             "{} points in one request; send at most {MAX_BATCH} per request",
+@@ -192,6 +223,7 @@ async fn delete_points(
+     Path(name): Path<String>,
+     JsonBody(body): JsonBody<DeleteBody>,
+ ) -> Result<Json<Value>, ApiError> {
++    s.writable()?;
+     let c = s.engine.get(&name)?;
+     let ack = blocking(move || c.delete(body.ids)).await?;
+     Ok(Json(json!({ "seq": ack.seq, "deleted": ack.affected })))
+@@ -247,6 +279,7 @@ async fn snapshot(State(s): Shared, Path(name): Path<String>) -> Result<Json<Val
+ }
+ 
+ async fn optimize(State(s): Shared, Path(name): Path<String>) -> Result<Json<Value>, ApiError> {
++    s.writable()?;
+     let c = s.engine.get(&name)?;
+     let info = blocking(move || c.optimize()).await?;
+     Ok(Json(json!(info)))
+diff --git a/crates/lodestone-server/src/config.rs b/crates/lodestone-server/src/config.rs
+index 7a48d37..79bf6da 100644
+--- a/crates/lodestone-server/src/config.rs
++++ b/crates/lodestone-server/src/config.rs
+@@ -7,13 +7,23 @@ use std::time::Duration;
+ 
+ use lodestone_core::Fsync;
+ 
++#[derive(Debug, Clone, PartialEq)]
++pub enum Role {
++    /// Accepts reads and writes; followers copy its log.
++    Leader,
++    /// Read-only copy of a leader, kept up to date by pulling its log.
++    Follower { leader: String },
++}
++
+ #[derive(Debug, Clone)]
+ pub struct Config {
+     pub listen: SocketAddr,
+     pub data_dir: PathBuf,
++    pub role: Role,
+     pub fsync: Fsync,
+     pub fsync_interval: Duration,
+     pub snapshot_wal_bytes: u64,
++    pub replication_interval: Duration,
+     pub api_key: Option<String>,
+     pub max_body_bytes: usize,
+     pub log_json: bool,
+@@ -26,6 +36,15 @@ fn parse<T: std::str::FromStr>(vars: &HashMap<String, String>, key: &str, defaul
+     }
+ }
+ 
++fn url(key: &str, v: &str) -> Result<String, String> {
++    let v = v.trim().trim_end_matches('/');
++    if v.starts_with("http://") || v.starts_with("https://") {
++        Ok(v.to_string())
++    } else {
++        Err(format!("{key}: {v:?} must start with http:// or https://"))
++    }
++}
++
+ impl Config {
+     pub fn from_env() -> Result<Self, String> {
+         Self::from_vars(&std::env::vars().collect())
+@@ -33,6 +52,15 @@ impl Config {
+ 
+     pub fn from_vars(vars: &HashMap<String, String>) -> Result<Self, String> {
+         let get = |k: &str| vars.get(k).map(|v| v.trim()).filter(|v| !v.is_empty());
++        let role = match get("LODESTONE_ROLE").unwrap_or("leader") {
++            "leader" => Role::Leader,
++            "follower" => {
++                let leader = get("LODESTONE_LEADER_URL")
++                    .ok_or("LODESTONE_ROLE=follower needs LODESTONE_LEADER_URL")?;
++                Role::Follower { leader: url("LODESTONE_LEADER_URL", leader)? }
++            }
++            other => return Err(format!("LODESTONE_ROLE={other:?}: use leader or follower")),
++        };
+         let fsync = match get("LODESTONE_FSYNC").unwrap_or("always") {
+             "always" => Fsync::Always,
+             "periodic" => Fsync::Periodic,
+@@ -53,9 +81,11 @@ impl Config {
+         Ok(Self {
+             listen: parse(vars, "LODESTONE_LISTEN", SocketAddr::from(([0, 0, 0, 0], 7700)))?,
+             data_dir: PathBuf::from(get("LODESTONE_DATA_DIR").unwrap_or("./data")),
++            role,
+             fsync,
+             fsync_interval: interval("LODESTONE_FSYNC_INTERVAL_MS", 200)?,
+             snapshot_wal_bytes: parse::<u64>(vars, "LODESTONE_SNAPSHOT_WAL_MB", 64)?.max(1) << 20,
++            replication_interval: interval("LODESTONE_REPLICATION_INTERVAL_MS", 250)?,
+             api_key: get("LODESTONE_API_KEY").map(str::to_string),
+             max_body_bytes: parse::<usize>(vars, "LODESTONE_MAX_BODY_MB", 64)?.max(1) << 20,
+             log_json,
+@@ -75,14 +105,27 @@ mod tests {
+     fn defaults() {
+         let c = Config::from_vars(&vars(&[])).unwrap();
+         assert_eq!(c.listen.port(), 7700);
++        assert_eq!(c.role, Role::Leader);
+         assert_eq!(c.fsync, Fsync::Always);
+         assert_eq!(c.snapshot_wal_bytes, 64 << 20);
+         assert!(c.api_key.is_none());
+     }
+ 
++    #[test]
++    fn follower_role() {
++        let c = Config::from_vars(&vars(&[
++            ("LODESTONE_ROLE", "follower"),
++            ("LODESTONE_LEADER_URL", "http://leader:7700/"),
++        ]))
++        .unwrap();
++        assert_eq!(c.role, Role::Follower { leader: "http://leader:7700".into() });
++    }
++
+     #[test]
+     fn errors_name_the_variable() {
+         for (pairs, expected) in [
++            (vec![("LODESTONE_ROLE", "follower")], "LODESTONE_LEADER_URL"),
++            (vec![("LODESTONE_ROLE", "boss")], "LODESTONE_ROLE"),
+             (vec![("LODESTONE_FSYNC", "never")], "LODESTONE_FSYNC"),
+             (vec![("LODESTONE_LISTEN", "nowhere")], "LODESTONE_LISTEN"),
+             (vec![("LODESTONE_LOG_FORMAT", "xml")], "LODESTONE_LOG_FORMAT"),
+diff --git a/crates/lodestone-server/src/lib.rs b/crates/lodestone-server/src/lib.rs
+index 7ed761f..fef7233 100644
+--- a/crates/lodestone-server/src/lib.rs
++++ b/crates/lodestone-server/src/lib.rs
+@@ -1,18 +1,20 @@
+-//! Lodestone's HTTP server: REST API.
++//! Lodestone's HTTP server: REST API and replication to followers.
+ 
+ pub mod api;
+ pub mod config;
+ pub mod error;
+ pub mod metrics;
++pub mod replication;
+ 
+ use std::sync::Arc;
++use std::sync::atomic::AtomicBool;
+ use std::time::Duration;
+ 
+ use axum::Router;
+ use lodestone_core::{Engine, EngineOptions, Fsync};
+ 
+ use crate::api::AppState;
+-use crate::config::Config;
++use crate::config::{Config, Role};
+ 
+ /// A built application and its engine (to flush on shutdown).
+ pub struct App {
+@@ -20,21 +22,31 @@ pub struct App {
+     pub engine: Arc<Engine>,
+ }
+ 
+-/// Opens the data directory, starts background tasks and builds the routes.
++/// Opens the data directory, starts background tasks and builds the routes for the configured role.
+ pub async fn build(cfg: &Config) -> Result<App, Box<dyn std::error::Error + Send + Sync>> {
+     let (dir, fsync) = (cfg.data_dir.clone(), cfg.fsync);
+     let engine =
+         Arc::new(tokio::task::spawn_blocking(move || Engine::open(&dir, EngineOptions { fsync })).await??);
++    let leader = match &cfg.role {
++        Role::Follower { leader } => Some(leader.clone()),
++        _ => None,
++    };
+     let state = Arc::new(AppState {
+         engine: engine.clone(),
+         metrics: Default::default(),
+         api_key: cfg.api_key.clone(),
++        ready: AtomicBool::new(leader.is_none()),
++        leader: leader.clone(),
+     });
+ 
+     if fsync == Fsync::Periodic {
+         tokio::spawn(flush_periodically(engine.clone(), cfg.fsync_interval));
+     }
+     tokio::spawn(snapshot_when_large(engine.clone(), cfg.snapshot_wal_bytes));
++    if let Some(leader) = leader {
++        tracing::info!(%leader, "starting as a follower");
++        tokio::spawn(replication::Follower::new(state.clone(), leader).run(cfg.replication_interval));
++    }
+     Ok(App { router: api::router(state, cfg.max_body_bytes), engine })
+ }
+ 
+diff --git a/crates/lodestone-server/src/metrics.rs b/crates/lodestone-server/src/metrics.rs
+index b9c6d04..73d3778 100644
+--- a/crates/lodestone-server/src/metrics.rs
++++ b/crates/lodestone-server/src/metrics.rs
+@@ -3,6 +3,7 @@
+ use std::collections::BTreeMap;
+ use std::fmt::Write;
+ use std::sync::Mutex;
++use std::sync::atomic::{AtomicU64, Ordering};
+ use std::time::Duration;
+ 
+ const BUCKETS: [f64; 13] = [0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 10.0];
+@@ -18,6 +19,8 @@ struct Histogram {
+ pub struct Metrics {
+     requests: Mutex<BTreeMap<(String, u16), u64>>,
+     latency: Mutex<BTreeMap<String, Histogram>>,
++    lag: Mutex<BTreeMap<String, u64>>,
++    replication_errors: AtomicU64,
+ }
+ 
+ /// Name, help text and value of a per-collection gauge.
+@@ -50,7 +53,15 @@ impl Metrics {
+         h.sum += secs;
+     }
+ 
+-    pub fn render(&self, collections: &[CollectionGauges]) -> String {
++    pub fn set_lag(&self, collection: &str, records: u64) {
++        self.lag.lock().unwrap_or_else(|e| e.into_inner()).insert(collection.to_string(), records);
++    }
++
++    pub fn replication_error(&self) {
++        self.replication_errors.fetch_add(1, Ordering::Relaxed);
++    }
++
++    pub fn render(&self, collections: &[CollectionGauges], follower: bool) -> String {
+         let mut out = String::new();
+         out.push_str("# HELP lodestone_http_requests_total HTTP requests by route and status.\n");
+         out.push_str("# TYPE lodestone_http_requests_total counter\n");
+@@ -96,6 +107,20 @@ impl Metrics {
+                 let _ = writeln!(out, "{name}{{collection=\"{}\"}} {}", c.name, value(c));
+             }
+         }
++        if follower {
++            out.push_str("# HELP lodestone_replication_lag_records Records the leader has that this follower has not applied.\n");
++            out.push_str("# TYPE lodestone_replication_lag_records gauge\n");
++            for (c, lag) in self.lag.lock().unwrap_or_else(|e| e.into_inner()).iter() {
++                let _ = writeln!(out, "lodestone_replication_lag_records{{collection=\"{c}\"}} {lag}");
++            }
++            out.push_str("# HELP lodestone_replication_errors_total Failed replication rounds.\n");
++            out.push_str("# TYPE lodestone_replication_errors_total counter\n");
++            let _ = writeln!(
++                out,
++                "lodestone_replication_errors_total {}",
++                self.replication_errors.load(Ordering::Relaxed)
++            );
++        }
+         out
+     }
+ }
+@@ -110,14 +135,17 @@ mod tests {
+         m.observe("/v1/collections/{name}/search", 200, Duration::from_millis(3));
+         m.observe("/v1/collections/{name}/search", 200, Duration::from_secs(30));
+         m.observe("/v1/collections/{name}/search", 400, Duration::from_micros(10));
++        m.set_lag("docs", 4);
+         let gauges =
+             [CollectionGauges { name: "docs".into(), points: 10, deleted: 1, wal_bytes: 99, seq: 7 }];
+-        let text = m.render(&gauges);
++        let text = m.render(&gauges, true);
+         assert!(text.contains(
+             "lodestone_http_requests_total{route=\"/v1/collections/{name}/search\",status=\"200\"} 2"
+         ));
+         assert!(text.contains("le=\"0.005\"} 2"), "{text}"); // 10µs and 3ms
+         assert!(text.contains("le=\"+Inf\"} 3"));
+         assert!(text.contains("lodestone_collection_points{collection=\"docs\"} 10"));
++        assert!(text.contains("lodestone_replication_lag_records{collection=\"docs\"} 4"));
++        assert!(!m.render(&gauges, false).contains("replication"));
+     }
+ }
+diff --git a/crates/lodestone-server/src/replication.rs b/crates/lodestone-server/src/replication.rs
+new file mode 100644
+index 0000000..20ad576
+--- /dev/null
++++ b/crates/lodestone-server/src/replication.rs
+@@ -0,0 +1,160 @@
++//! Follower side of replication.
++//!
++//! A follower polls its leader: it mirrors the list of collections, then asks each collection's
++//! log for the records after its own sequence number and applies them unchanged, so both nodes
++//! hold the same log. When the leader no longer has those records (a snapshot replaced them),
++//! or the leader's sequence is behind the follower's (the collection was recreated), the follower
++//! downloads a full snapshot instead. Replication is asynchronous: a follower answers reads with
++//! data that may be a few hundred milliseconds old.
++
++use std::collections::HashMap;
++use std::sync::Arc;
++use std::sync::atomic::Ordering;
++use std::time::Duration;
++
++use lodestone_core::CollectionConfig;
++use reqwest::StatusCode;
++use serde::Deserialize;
++
++use crate::api::{AppState, SEQ_HEADER};
++
++#[derive(Deserialize)]
++struct Catalog {
++    collections: Vec<CatalogEntry>,
++}
++
++#[derive(Deserialize)]
++struct CatalogEntry {
++    name: String,
++    config: CollectionConfig,
++}
++
++pub struct Follower {
++    state: Arc<AppState>,
++    leader: String,
++    client: reqwest::Client,
++}
++
++type BoxError = Box<dyn std::error::Error + Send + Sync>;
++
++impl Follower {
++    pub fn new(state: Arc<AppState>, leader: String) -> Self {
++        let client = reqwest::Client::builder()
++            .timeout(Duration::from_secs(60))
++            .connect_timeout(Duration::from_secs(5))
++            .build()
++            .expect("HTTP client");
++        Self { state, leader, client }
++    }
++
++    fn get(&self, path: &str) -> reqwest::RequestBuilder {
++        let req = self.client.get(format!("{}{path}", self.leader));
++        match &self.state.api_key {
++            Some(key) => req.bearer_auth(key),
++            None => req,
++        }
++    }
++
++    /// Replicates forever, every `interval`, backing off while the leader is unreachable.
++    pub async fn run(self, interval: Duration) {
++        let mut delay = interval;
++        loop {
++            match self.sync_once().await {
++                Ok(()) => {
++                    if !self.state.ready.swap(true, Ordering::AcqRel) {
++                        tracing::info!(leader = %self.leader, "caught up with the leader");
++                    }
++                    delay = interval;
++                }
++                Err(e) => {
++                    self.state.metrics.replication_error();
++                    tracing::warn!(leader = %self.leader, error = %e, "replication round failed");
++                    delay = (delay * 2).min(Duration::from_secs(5));
++                }
++            }
++            tokio::time::sleep(delay).await;
++        }
++    }
++
++    pub async fn sync_once(&self) -> Result<(), BoxError> {
++        let resp = self.get("/internal/catalog").send().await?.error_for_status()?;
++        let catalog: Catalog = resp.json().await?;
++        let wanted: HashMap<&str, &CollectionConfig> =
++            catalog.collections.iter().map(|c| (c.name.as_str(), &c.config)).collect();
++        let engine = self.state.engine.clone();
++        for local in engine.list() {
++            let keep = wanted.get(local.name()).is_some_and(|cfg| **cfg == local.config());
++            if !keep {
++                let (e, name) = (engine.clone(), local.name().to_string());
++                tracing::info!(collection = %name, "dropping a collection the leader no longer has");
++                tokio::task::spawn_blocking(move || e.drop_collection(&name)).await??;
++            }
++        }
++        for entry in &catalog.collections {
++            if engine.get(&entry.name).is_err() {
++                let (e, name, cfg) = (engine.clone(), entry.name.clone(), entry.config.clone());
++                tracing::info!(collection = %name, "creating a collection from the leader");
++                tokio::task::spawn_blocking(move || e.create(&name, cfg)).await??;
++            }
++            self.sync_collection(&entry.name).await?;
++        }
++        Ok(())
++    }
++
++    async fn sync_collection(&self, name: &str) -> Result<(), BoxError> {
++        let coll = self.state.engine.get(name)?;
++        loop {
++            let after = coll.seq();
++            let resp = self.get(&format!("/internal/collections/{name}/wal?after={after}")).send().await?;
++            if resp.status() == StatusCode::GONE {
++                self.install_snapshot(name).await?;
++                continue;
++            }
++            let resp = resp.error_for_status()?;
++            let leader_seq: u64 = resp
++                .headers()
++                .get(SEQ_HEADER)
++                .and_then(|v| v.to_str().ok())
++                .and_then(|v| v.parse().ok())
++                .ok_or("leader response has no sequence header")?;
++            if leader_seq < after {
++                tracing::warn!(
++                    collection = name,
++                    leader_seq,
++                    local_seq = after,
++                    "leader is behind; starting over"
++                );
++                self.install_snapshot(name).await?;
++                continue;
++            }
++            let frames = resp.bytes().await?;
++            let seq = if frames.is_empty() {
++                after
++            } else {
++                let c = coll.clone();
++                tokio::task::spawn_blocking(move || c.apply_frames(&frames)).await??
++            };
++            self.state.metrics.set_lag(name, leader_seq.saturating_sub(seq));
++            if seq >= leader_seq {
++                return Ok(());
++            }
++            if seq == after {
++                return Err(format!("no progress replicating {name} at sequence {seq}").into());
++            }
++        }
++    }
++
++    async fn install_snapshot(&self, name: &str) -> Result<(), BoxError> {
++        tracing::info!(collection = name, "downloading a snapshot from the leader");
++        let bytes = self
++            .get(&format!("/internal/collections/{name}/snapshot"))
++            .send()
++            .await?
++            .error_for_status()?
++            .bytes()
++            .await?;
++        let coll = self.state.engine.get(name)?;
++        tokio::task::spawn_blocking(move || coll.install_snapshot(&bytes)).await??;
++        Ok(())
++    }
++}
+diff --git a/crates/lodestone-server/tests/api.rs b/crates/lodestone-server/tests/api.rs
+index 4e799ab..73162e8 100644
+--- a/crates/lodestone-server/tests/api.rs
++++ b/crates/lodestone-server/tests/api.rs
+@@ -172,4 +172,5 @@ async fn api_key_protects_everything_but_health_and_metrics() {
+     assert_eq!(Api::with_key(&node.url, "s3cret").get("/v1/collections").await.0, 200);
+     assert_eq!(Api::new(&node.url).get("/internal/catalog").await.0, 401);
+     assert_eq!(Api::new(&node.url).get("/healthz").await.0, 200);
++    assert_eq!(Api::new(&node.url).get("/readyz").await.0, 200);
+ }
+diff --git a/crates/lodestone-server/tests/common/mod.rs b/crates/lodestone-server/tests/common/mod.rs
+index 80fb115..9a8b032 100644
+--- a/crates/lodestone-server/tests/common/mod.rs
++++ b/crates/lodestone-server/tests/common/mod.rs
+@@ -146,3 +146,16 @@ pub fn point(id: u64, dim: usize) -> Value {
+ pub fn ids(hits: &Value) -> Vec<u64> {
+     hits["hits"].as_array().unwrap().iter().map(|h| h["id"].as_u64().unwrap()).collect()
+ }
++
++/// Polls until `check` passes or the timeout expires.
++pub async fn eventually<F, Fut>(what: &str, mut check: F)
++where
++    F: FnMut() -> Fut,
++    Fut: std::future::Future<Output = bool>,
++{
++    let deadline = Instant::now() + Duration::from_secs(20);
++    while !check().await {
++        assert!(Instant::now() < deadline, "timed out waiting for: {what}");
++        tokio::time::sleep(Duration::from_millis(100)).await;
++    }
++}
+diff --git a/crates/lodestone-server/tests/replication.rs b/crates/lodestone-server/tests/replication.rs
+new file mode 100644
+index 0000000..20e0eac
+--- /dev/null
++++ b/crates/lodestone-server/tests/replication.rs
+@@ -0,0 +1,85 @@
++mod common;
++
++use common::{Api, Node, eventually, ids, point};
++use reqwest::Method;
++use serde_json::{Value, json};
++
++async fn seq(api: &Api, name: &str) -> Option<u64> {
++    let (status, v) = api.get(&format!("/v1/collections/{name}")).await;
++    (status == 200).then(|| v["seq"].as_u64().unwrap())
++}
++
++async fn upsert(api: &Api, range: std::ops::Range<u64>) {
++    let points: Vec<Value> = range.map(|i| point(i, 8)).collect();
++    api.ok(Method::PUT, "/v1/collections/docs/points", Some(json!({ "points": points }))).await;
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++async fn follower_mirrors_the_leader() {
++    let dir = tempfile::tempdir().unwrap();
++    let leader_node = Node::start(dir.path(), "leader", &[]).await;
++    let follower_env = [
++        ("LODESTONE_ROLE", "follower"),
++        ("LODESTONE_LEADER_URL", leader_node.url.as_str()),
++        ("LODESTONE_REPLICATION_INTERVAL_MS", "50"),
++    ];
++    let mut follower_node = Node::start(dir.path(), "follower", &follower_env).await;
++    let (leader, follower) = (Api::new(&leader_node.url), Api::new(&follower_node.url));
++
++    leader
++        .ok(
++            Method::PUT,
++            "/v1/collections/docs",
++            Some(json!({ "dim": 8, "metric": "cosine", "text_field": "text" })),
++        )
++        .await;
++    for start in (0..500).step_by(100) {
++        upsert(&leader, start..start + 100).await;
++    }
++    leader.post("/v1/collections/docs/points/delete", json!({ "ids": [1, 2, 3] })).await;
++    let target = seq(&leader, "docs").await;
++    eventually("follower catches up", || async { seq(&follower, "docs").await == target }).await;
++    assert_eq!(follower.get("/readyz").await.0, 200);
++
++    // Same log, same index: identical answers.
++    for q in [5u64, 77, 321] {
++        let body = json!({ "vector": point(q, 8)["vector"], "k": 10 });
++        let a = leader.post("/v1/collections/docs/search", body.clone()).await.1;
++        let b = follower.post("/v1/collections/docs/search", body).await.1;
++        assert_eq!(ids(&a), ids(&b));
++    }
++    let text =
++        follower.post("/v1/collections/docs/search/text", json!({ "query": "number 77", "k": 1 })).await.1;
++    assert_eq!(ids(&text), [77]);
++
++    // Followers refuse writes and say where to send them.
++    let (status, v) = follower.put("/v1/collections/docs/points", json!({ "points": [point(9, 8)] })).await;
++    assert_eq!(status, 409);
++    assert_eq!(v["error"]["code"], "read_only");
++    assert!(v["error"]["message"].as_str().unwrap().contains(&leader_node.url));
++
++    // While the follower is down the leader snapshots, dropping the records it would need:
++    // on restart the follower downloads a snapshot and continues from there.
++    follower_node.kill();
++    upsert(&leader, 500..600).await;
++    leader.ok(Method::POST, "/v1/collections/docs/snapshot", Some(json!({}))).await;
++    upsert(&leader, 600..650).await;
++    follower_node.restart().await;
++    let target = seq(&leader, "docs").await;
++    eventually("follower recovers from a snapshot", || async { seq(&follower, "docs").await == target })
++        .await;
++    let points = |v: Value| v["points"].as_u64();
++    assert_eq!(points(follower.get("/v1/collections/docs").await.1), Some(647));
++
++    // Catalog changes propagate.
++    leader.ok(Method::PUT, "/v1/collections/other", Some(json!({ "dim": 2, "metric": "l2" }))).await;
++    leader.ok(Method::DELETE, "/v1/collections/docs", None).await;
++    eventually("drop and create propagate", || async {
++        follower.get("/v1/collections/docs").await.0 == 404
++            && follower.get("/v1/collections/other").await.0 == 200
++    })
++    .await;
++
++    let metrics = reqwest::get(format!("{}/metrics", follower_node.url)).await.unwrap().text().await.unwrap();
++    assert!(metrics.contains("lodestone_replication_lag_records"));
++}

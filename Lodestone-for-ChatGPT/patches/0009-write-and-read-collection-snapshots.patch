@@ -1,0 +1,318 @@
+Subject: [PATCH 0009/0040] Write and read collection snapshots
+
+Date: 17 September
+
+A snapshot holds vectors, ids, the deleted set, payloads and the graph, so loading it does
+not rebuild the index. It starts with a magic number and the sequence number it covers and
+ends with a CRC32 of everything before it.
+
+---
+ crates/lodestone-core/src/bitset.rs     |   9 +++
+ crates/lodestone-core/src/collection.rs | 111 ++++++++++++++++++++++++++++++++
+ crates/lodestone-core/src/hnsw.rs       |  75 +++++++++++++++++++++
+ crates/lodestone-core/src/vectors.rs    |   9 +++
+ 4 files changed, 204 insertions(+)
+
+diff --git a/crates/lodestone-core/src/bitset.rs b/crates/lodestone-core/src/bitset.rs
+index 6129e8f..8c2baa6 100644
+--- a/crates/lodestone-core/src/bitset.rs
++++ b/crates/lodestone-core/src/bitset.rs
+@@ -9,6 +9,14 @@ impl BitSet {
+         Self::default()
+     }
+ 
++    pub fn from_words(words: Vec<u64>) -> Self {
++        Self { words }
++    }
++
++    pub fn words(&self) -> &[u64] {
++        &self.words
++    }
++
+     #[inline]
+     pub fn contains(&self, i: u32) -> bool {
+         let (w, b) = (i as usize / 64, i % 64);
+@@ -48,5 +56,6 @@ mod tests {
+         assert!(s.insert(0) && s.insert(63) && s.insert(64));
+         assert!(s.contains(1000) && s.contains(63) && s.contains(64) && !s.contains(65));
+         assert_eq!(s.len(), 4);
++        assert_eq!(BitSet::from_words(s.words().to_vec()), s);
+     }
+ }
+diff --git a/crates/lodestone-core/src/collection.rs b/crates/lodestone-core/src/collection.rs
+index c1829a9..9a5dd32 100644
+--- a/crates/lodestone-core/src/collection.rs
++++ b/crates/lodestone-core/src/collection.rs
+@@ -1,11 +1,13 @@
+ //! One collection in memory: vectors, ids, payloads, the HNSW graph and the keyword index.
+ 
+ use std::collections::{BinaryHeap, HashMap};
++use std::io::{self, Read, Write};
+ 
+ use serde::{Deserialize, Serialize};
+ use serde_json::{Map, Value};
+ 
+ use crate::bitset::BitSet;
++use crate::codec::{self, CrcReader, CrcWriter};
+ use crate::distance::Metric;
+ use crate::error::{Error, Result};
+ use crate::filter::Filter;
+@@ -16,6 +18,7 @@ use crate::vectors::Vectors;
+ pub const MAX_DIM: usize = 4096;
+ pub const MAX_K: usize = 1000;
+ pub const DEFAULT_EF: usize = 128;
++const SNAPSHOT_MAGIC: &[u8; 8] = b"LDSNAP01";
+ const MAX_PAYLOAD_BYTES: usize = 1 << 20;
+ /// Below this share of matching points a filtered search scans the matches exactly instead of
+ /// walking the graph, where it would visit many rejected nodes for each accepted one.
+@@ -392,6 +395,93 @@ impl Collection {
+             .map(|(o, score)| self.hit(Neighbor { distance: 0.0, id: o }, score, req.with_payload, false))
+             .collect())
+     }
++
++    /// Writes the whole collection, tagged with the last applied sequence number.
++    pub fn write_snapshot(&self, w: impl Write, seq: u64) -> io::Result<()> {
++        let mut w = CrcWriter::new(w);
++        w.write_all(SNAPSHOT_MAGIC)?;
++        codec::put_u64(&mut w, seq)?;
++        codec::put_u32(&mut w, self.config.dim as u32)?;
++        codec::put_u32(&mut w, self.ids.len() as u32)?;
++        codec::put_f32s(&mut w, self.vectors.raw())?;
++        for id in &self.ids {
++            codec::put_u64(&mut w, *id)?;
++        }
++        codec::put_u32(&mut w, self.deleted.words().len() as u32)?;
++        for word in self.deleted.words() {
++            codec::put_u64(&mut w, *word)?;
++        }
++        for p in &self.payloads {
++            match p {
++                Some(p) => codec::put_bytes(&mut w, &serde_json::to_vec(p)?)?,
++                None => codec::put_u32(&mut w, 0)?,
++            }
++        }
++        self.index.write_to(&mut w)?;
++        w.finish()?.flush()
++    }
++
++    /// Reads a snapshot written by [`Collection::write_snapshot`]; returns it with its sequence number.
++    pub fn read_snapshot(r: impl Read, config: CollectionConfig) -> io::Result<(Self, u64)> {
++        let bad = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_string());
++        let mut r = CrcReader::new(r);
++        let mut magic = [0u8; 8];
++        r.read_exact(&mut magic)?;
++        if &magic != SNAPSHOT_MAGIC {
++            return Err(bad("not a Lodestone snapshot"));
++        }
++        let seq = codec::get_u64(&mut r)?;
++        let dim = codec::get_u32(&mut r)? as usize;
++        if dim != config.dim {
++            return Err(bad("snapshot dimension differs from the collection's"));
++        }
++        let n = codec::get_u32(&mut r)? as usize;
++        let mut data = Vec::new();
++        codec::get_f32s(&mut r, n * dim, &mut data)?;
++        let mut ids = Vec::with_capacity(n);
++        for _ in 0..n {
++            ids.push(codec::get_u64(&mut r)?);
++        }
++        let words = codec::get_u32(&mut r)? as usize;
++        if words > n / 64 + 1 {
++            return Err(bad("deleted set larger than the collection"));
++        }
++        let mut deleted = Vec::with_capacity(words);
++        for _ in 0..words {
++            deleted.push(codec::get_u64(&mut r)?);
++        }
++        let deleted = BitSet::from_words(deleted);
++        let mut payloads = Vec::with_capacity(n);
++        for _ in 0..n {
++            let bytes = codec::get_bytes(&mut r, MAX_PAYLOAD_BYTES)?;
++            payloads.push(if bytes.is_empty() { None } else { Some(serde_json::from_slice(&bytes)?) });
++        }
++        let index = Hnsw::read_from(&mut r, config.hnsw, config.metric)?;
++        if index.len() != n {
++            return Err(bad("graph size differs from the number of points"));
++        }
++        if !r.verify()? {
++            return Err(bad("checksum mismatch"));
++        }
++
++        let mut offsets = HashMap::with_capacity(n);
++        let mut text = config.text_field.as_ref().map(|_| TextIndex::new());
++        for (o, id) in ids.iter().enumerate() {
++            if deleted.contains(o as u32) {
++                continue;
++            }
++            if offsets.insert(*id, o as u32).is_some() {
++                return Err(bad("the same id is live twice"));
++            }
++            if let (Some(t), Some(field)) = (&mut text, &config.text_field) {
++                if let Some(Value::String(s)) = payloads[o].as_ref().and_then(|p: &Payload| p.get(field)) {
++                    t.add(o as u32, s);
++                }
++            }
++        }
++        let vectors = Vectors::from_raw(dim, data);
++        Ok((Self { config, vectors, ids, offsets, payloads, deleted, index, text }, seq))
++    }
+ }
+ 
+ #[cfg(test)]
+@@ -548,4 +638,25 @@ mod tests {
+         let r = TextSearchRequest { query: "x".into(), k: 1, ..Default::default() };
+         assert!(matches!(plain.text_search(&r), Err(Error::NoTextIndex)));
+     }
++
++    #[test]
++    fn snapshot_round_trip() {
++        let mut c = circle(500);
++        c.apply_delete(&[3, 4]);
++        c.apply_upsert(&[point(10, vec![0.0, 1.0], json!({"text": "updated"}))]);
++        let mut buf = Vec::new();
++        c.write_snapshot(&mut buf, 77).unwrap();
++        let (back, seq) = Collection::read_snapshot(buf.as_slice(), c.config.clone()).unwrap();
++        assert_eq!(seq, 77);
++        assert_eq!(back.info(), c.info());
++        assert_eq!(back.get(10), c.get(10));
++        let r = req(vec![0.2, 0.9], 10);
++        assert_eq!(back.search(&r).unwrap(), c.search(&r).unwrap());
++        let t = TextSearchRequest { query: "updated".into(), k: 3, ..Default::default() };
++        assert_eq!(back.text_search(&t).unwrap()[0].id, 10);
++
++        let mid = buf.len() / 2;
++        buf[mid] ^= 1;
++        assert!(Collection::read_snapshot(buf.as_slice(), c.config.clone()).is_err());
++    }
+ }
+diff --git a/crates/lodestone-core/src/hnsw.rs b/crates/lodestone-core/src/hnsw.rs
+index c8995ca..81d99e3 100644
+--- a/crates/lodestone-core/src/hnsw.rs
++++ b/crates/lodestone-core/src/hnsw.rs
+@@ -8,10 +8,12 @@
+ 
+ use std::cmp::{Ordering, Reverse};
+ use std::collections::BinaryHeap;
++use std::io::{self, Read, Write};
+ use std::sync::Mutex;
+ 
+ use serde::{Deserialize, Serialize};
+ 
++use crate::codec::{get_u8, get_u32, get_u64, put_u8, put_u32, put_u64};
+ use crate::distance::Metric;
+ use crate::vectors::Vectors;
+ 
+@@ -343,6 +345,63 @@ impl Hnsw {
+         found.truncate(k);
+         found
+     }
++
++    pub fn write_to(&self, w: &mut impl Write) -> io::Result<()> {
++        put_u32(w, self.entry.unwrap_or(u32::MAX))?;
++        put_u32(w, self.max_level as u32)?;
++        put_u64(w, self.rng)?;
++        put_u32(w, self.links.len() as u32)?;
++        for node in &self.links {
++            put_u8(w, (node.len() - 1) as u8)?;
++            for layer in node {
++                put_u32(w, layer.len() as u32)?;
++                for &id in layer {
++                    put_u32(w, id)?;
++                }
++            }
++        }
++        Ok(())
++    }
++
++    pub fn read_from(r: &mut impl Read, params: HnswParams, metric: Metric) -> io::Result<Self> {
++        let bad = |what: &str| io::Error::new(io::ErrorKind::InvalidData, format!("HNSW graph: {what}"));
++        let entry = get_u32(r)?;
++        let max_level = get_u32(r)? as usize;
++        let rng = get_u64(r)?;
++        let n = get_u32(r)? as usize;
++        if max_level > MAX_LEVEL {
++            return Err(bad("level out of range"));
++        }
++        let mut links = Vec::with_capacity(n);
++        for _ in 0..n {
++            let level = get_u8(r)? as usize;
++            if level > max_level {
++                return Err(bad("node level above the top level"));
++            }
++            let mut node = Vec::with_capacity(level + 1);
++            for layer in 0..=level {
++                let count = get_u32(r)? as usize;
++                if count > params.m * 2 + 1 || (layer > 0 && count > params.m + 1) {
++                    return Err(bad("too many links"));
++                }
++                let mut ids = Vec::with_capacity(count);
++                for _ in 0..count {
++                    let id = get_u32(r)?;
++                    if id as usize >= n {
++                        return Err(bad("link to a missing node"));
++                    }
++                    ids.push(id);
++                }
++                node.push(ids);
++            }
++            links.push(node);
++        }
++        let entry = if entry == u32::MAX { None } else { Some(entry) };
++        if entry.is_some_and(|e| e as usize >= n) || (entry.is_none() && n > 0) {
++            return Err(bad("bad entry point"));
++        }
++        Ok(Self { params, metric, links, entry, max_level, rng, visited: VisitedPool::default() })
++    }
+ }
+ 
+ #[cfg(test)]
+@@ -440,6 +499,22 @@ mod tests {
+         assert_eq!(index.search(&vectors, &[0.0, 0.0], 5, 10, None).len(), 1);
+     }
+ 
++    #[test]
++    fn serialization_round_trip_gives_identical_results() {
++        let data = clustered(800, 16, 11);
++        let (vectors, index) = build(&data, Metric::Cosine);
++        let mut buf = Vec::new();
++        index.write_to(&mut buf).unwrap();
++        let back = Hnsw::read_from(&mut buf.as_slice(), index.params, Metric::Cosine).unwrap();
++        for i in [0u32, 17, 400] {
++            let a = index.search(&vectors, vectors.get(i), 10, 40, None);
++            let b = back.search(&vectors, vectors.get(i), 10, 40, None);
++            assert_eq!(a, b);
++        }
++        buf[20] = 0xFF; // corrupt a link count or id
++        assert!(Hnsw::read_from(&mut buf.as_slice(), index.params, Metric::Cosine).is_err());
++    }
++
+     #[test]
+     fn params_are_validated() {
+         assert!(HnswParams::default().validate().is_ok());
+diff --git a/crates/lodestone-core/src/vectors.rs b/crates/lodestone-core/src/vectors.rs
+index 554b1cd..8f185a5 100644
+--- a/crates/lodestone-core/src/vectors.rs
++++ b/crates/lodestone-core/src/vectors.rs
+@@ -10,6 +10,11 @@ impl Vectors {
+         Self { dim, data: Vec::new() }
+     }
+ 
++    pub fn from_raw(dim: usize, data: Vec<f32>) -> Self {
++        debug_assert!(dim > 0 && data.len() % dim == 0);
++        Self { dim, data }
++    }
++
+     pub fn dim(&self) -> usize {
+         self.dim
+     }
+@@ -22,6 +27,10 @@ impl Vectors {
+         self.data.is_empty()
+     }
+ 
++    pub fn raw(&self) -> &[f32] {
++        &self.data
++    }
++
+     #[inline]
+     pub fn get(&self, offset: u32) -> &[f32] {
+         let start = offset as usize * self.dim;

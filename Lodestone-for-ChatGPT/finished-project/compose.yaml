@@ -1,0 +1,60 @@
+# docker compose up                       leader on :7700, read-only follower on :7701, Prometheus on :9090
+# docker compose --profile sharded up     also two shards behind a router on :7710
+
+x-node: &node
+  build: .
+  image: lodestone:dev
+  restart: unless-stopped
+  environment: &env
+    LODESTONE_API_KEY: ${LODESTONE_API_KEY:-}
+    LODESTONE_FSYNC: ${LODESTONE_FSYNC:-always}
+
+services:
+  leader:
+    <<: *node
+    ports: ["7700:7700"]
+    volumes: ["leader-data:/data"]
+
+  follower:
+    <<: *node
+    ports: ["7701:7700"]
+    volumes: ["follower-data:/data"]
+    environment:
+      <<: *env
+      LODESTONE_ROLE: follower
+      LODESTONE_LEADER_URL: http://leader:7700
+    depends_on:
+      leader: { condition: service_healthy }
+
+  shard1:
+    <<: *node
+    profiles: [sharded]
+    volumes: ["shard1-data:/data"]
+
+  shard2:
+    <<: *node
+    profiles: [sharded]
+    volumes: ["shard2-data:/data"]
+
+  router:
+    <<: *node
+    profiles: [sharded]
+    ports: ["7710:7700"]
+    environment:
+      <<: *env
+      LODESTONE_ROLE: router
+      LODESTONE_SHARDS: http://shard1:7700,http://shard2:7700
+    depends_on:
+      shard1: { condition: service_healthy }
+      shard2: { condition: service_healthy }
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    ports: ["9090:9090"]
+    volumes: ["./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
+
+volumes:
+  leader-data:
+  follower-data:
+  shard1-data:
+  shard2-data:

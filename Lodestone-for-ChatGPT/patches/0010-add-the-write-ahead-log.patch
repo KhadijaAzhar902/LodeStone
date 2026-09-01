@@ -1,0 +1,651 @@
+Subject: [PATCH 0010/0040] Add the write-ahead log
+
+Date: 19 September
+
+Every change is a frame: length, CRC32 and a body with the operation and its sequence
+number. On open the log is read up to the first incomplete or corrupt frame and cut there,
+which is what a crash in the middle of a write leaves behind.
+
+---
+ Cargo.lock                         | 149 ++++++++++++++++
+ Cargo.toml                         |   2 +
+ crates/lodestone-core/Cargo.toml   |   4 +
+ crates/lodestone-core/src/error.rs |   6 +
+ crates/lodestone-core/src/lib.rs   |   1 +
+ crates/lodestone-core/src/wal.rs   | 352 +++++++++++++++++++++++++++++++++++++
+ 6 files changed, 514 insertions(+)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 2a7c2d0..53cad52 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2,6 +2,12 @@
+ # It is not intended for manual editing.
+ version = 4
+ 
++[[package]]
++name = "bitflags"
++version = "2.13.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
++
+ [[package]]
+ name = "cfg-if"
+ version = "1.0.5"
+@@ -17,12 +23,51 @@ dependencies = [
+  "cfg-if",
+ ]
+ 
++[[package]]
++name = "errno"
++version = "0.3.15"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
++dependencies = [
++ "libc",
++ "windows-sys 0.61.2",
++]
++
++[[package]]
++name = "fastrand"
++version = "2.5.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
++
++[[package]]
++name = "getrandom"
++version = "0.4.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "5f75376cdd048a779756122d303fbc591883b726d51683b0d6f681990d188f3f"
++dependencies = [
++ "cfg-if",
++ "libc",
++ "r-efi",
++]
++
+ [[package]]
+ name = "itoa"
+ version = "1.0.19"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
+ 
++[[package]]
++name = "libc"
++version = "0.2.192"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
++
++[[package]]
++name = "linux-raw-sys"
++version = "0.12.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
++
+ [[package]]
+ name = "lodestone-core"
+ version = "0.1.0-dev"
+@@ -30,7 +75,9 @@ dependencies = [
+  "crc32fast",
+  "serde",
+  "serde_json",
++ "tempfile",
+  "thiserror",
++ "tracing",
+ ]
+ 
+ [[package]]
+@@ -39,6 +86,18 @@ version = "2.8.4"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
+ 
++[[package]]
++name = "once_cell"
++version = "1.21.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
++
++[[package]]
++name = "pin-project-lite"
++version = "0.2.19"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
++
+ [[package]]
+ name = "proc-macro2"
+ version = "1.0.107"
+@@ -57,6 +116,25 @@ dependencies = [
+  "proc-macro2",
+ ]
+ 
++[[package]]
++name = "r-efi"
++version = "7.2.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
++
++[[package]]
++name = "rustix"
++version = "1.1.7"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "78fc28619c8989d5a51b5e9d2aa50debdfbb0ede0659b117f31a1bf800072f51"
++dependencies = [
++ "bitflags",
++ "errno",
++ "libc",
++ "linux-raw-sys",
++ "windows-sys 0.101.0",
++]
++
+ [[package]]
+ name = "serde"
+ version = "1.0.230"
+@@ -111,6 +189,19 @@ dependencies = [
+  "unicode-ident",
+ ]
+ 
++[[package]]
++name = "tempfile"
++version = "3.27.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
++dependencies = [
++ "fastrand",
++ "getrandom",
++ "once_cell",
++ "rustix",
++ "windows-sys 0.61.2",
++]
++
+ [[package]]
+ name = "thiserror"
+ version = "2.0.24"
+@@ -131,12 +222,70 @@ dependencies = [
+  "syn",
+ ]
+ 
++[[package]]
++name = "tracing"
++version = "0.1.45"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9261c4c33832b1ab2d4467efefbcb48b616461db0bc85dbbb398ef8058d71e77"
++dependencies = [
++ "pin-project-lite",
++ "tracing-attributes",
++ "tracing-core",
++]
++
++[[package]]
++name = "tracing-attributes"
++version = "0.1.32"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a1bf18edb3c3149ac77584ae2b04ad490ff938f9acf35a61296cf105509fef64"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "syn",
++]
++
++[[package]]
++name = "tracing-core"
++version = "0.1.37"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
++
+ [[package]]
+ name = "unicode-ident"
+ version = "1.0.27"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+ 
++[[package]]
++name = "windows-link"
++version = "0.2.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
++
++[[package]]
++name = "windows-link"
++version = "0.101.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4"
++
++[[package]]
++name = "windows-sys"
++version = "0.61.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
++dependencies = [
++ "windows-link 0.2.1",
++]
++
++[[package]]
++name = "windows-sys"
++version = "0.101.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "eed2df9f5f458664c87437f6758f0d93085b06433bf66b2b84c23c19f3d2012c"
++dependencies = [
++ "windows-link 0.101.0",
++]
++
+ [[package]]
+ name = "zmij"
+ version = "1.0.23"
+diff --git a/Cargo.toml b/Cargo.toml
+index b7eea67..06727d4 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -14,6 +14,8 @@ serde = { version = "1", features = ["derive"] }
+ serde_json = "1"
+ thiserror = "2"
+ crc32fast = "1"
++tracing = "0.1"
++tempfile = "3"
+ 
+ [workspace.lints.rust]
+ unsafe_code = "forbid"
+diff --git a/crates/lodestone-core/Cargo.toml b/crates/lodestone-core/Cargo.toml
+index 75d8366..d139632 100644
+--- a/crates/lodestone-core/Cargo.toml
++++ b/crates/lodestone-core/Cargo.toml
+@@ -12,6 +12,10 @@ serde.workspace = true
+ serde_json.workspace = true
+ thiserror.workspace = true
+ crc32fast.workspace = true
++tracing.workspace = true
++
++[dev-dependencies]
++tempfile.workspace = true
+ 
+ [lints]
+ workspace = true
+diff --git a/crates/lodestone-core/src/error.rs b/crates/lodestone-core/src/error.rs
+index b611d97..a15c77e 100644
+--- a/crates/lodestone-core/src/error.rs
++++ b/crates/lodestone-core/src/error.rs
+@@ -1,3 +1,5 @@
++use std::path::PathBuf;
++
+ /// Everything that can go wrong in the engine.
+ #[derive(Debug, thiserror::Error)]
+ pub enum Error {
+@@ -13,6 +15,10 @@ pub enum Error {
+     Invalid(String),
+     #[error("the collection has no text field configured, so it has no keyword index")]
+     NoTextIndex,
++    #[error("corrupt data in {}: {reason}", path.display())]
++    Corrupt { path: PathBuf, reason: String },
++    #[error(transparent)]
++    Io(#[from] std::io::Error),
+     #[error(transparent)]
+     Json(#[from] serde_json::Error),
+ }
+diff --git a/crates/lodestone-core/src/lib.rs b/crates/lodestone-core/src/lib.rs
+index 37b2e2d..a32f8a2 100644
+--- a/crates/lodestone-core/src/lib.rs
++++ b/crates/lodestone-core/src/lib.rs
+@@ -10,6 +10,7 @@ pub mod filter;
+ pub mod hnsw;
+ pub mod text;
+ pub mod vectors;
++pub mod wal;
+ 
+ pub use collection::{
+     Collection, CollectionConfig, CollectionInfo, Hit, HybridSearchRequest, Payload, Point, SearchRequest,
+diff --git a/crates/lodestone-core/src/wal.rs b/crates/lodestone-core/src/wal.rs
+new file mode 100644
+index 0000000..549763e
+--- /dev/null
++++ b/crates/lodestone-core/src/wal.rs
+@@ -0,0 +1,352 @@
++//! Write-ahead log.
++//!
++//! Every change is appended as a frame before it is applied in memory:
++//!
++//! ```text
++//! frame  = len: u32 | crc32(body): u32 | body
++//! body   = op: u8 | seq: u64 | data
++//! upsert = count: u32 | (id: u64 | dim: u32 | dim × f32 | payload_len: u32 | payload JSON)*
++//! delete = count: u32 | id: u64*
++//! ```
++//!
++//! On open the log is read up to the first frame that is short or fails its checksum, which is
++//! what a crash in the middle of a write leaves behind, and the file is cut there.
++
++use std::fs::{File, OpenOptions};
++use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
++use std::path::{Path, PathBuf};
++
++use crate::codec;
++use crate::collection::Point;
++use crate::error::{Error, Result};
++
++const OP_UPSERT: u8 = 1;
++const OP_DELETE: u8 = 2;
++const MAX_FRAME: usize = 256 << 20;
++
++#[derive(Debug, Clone, PartialEq)]
++pub enum Op {
++    Upsert(Vec<Point>),
++    Delete(Vec<u64>),
++}
++
++#[derive(Debug, Clone, PartialEq)]
++pub struct Record {
++    pub seq: u64,
++    pub op: Op,
++}
++
++fn frame(body: Vec<u8>) -> io::Result<Vec<u8>> {
++    let mut out = Vec::with_capacity(body.len() + 8);
++    codec::put_u32(&mut out, codec::len_u32(body.len())?)?;
++    codec::put_u32(&mut out, crc32fast::hash(&body))?;
++    out.extend_from_slice(&body);
++    Ok(out)
++}
++
++pub fn encode_upsert(seq: u64, points: &[Point]) -> io::Result<Vec<u8>> {
++    let mut b = Vec::new();
++    codec::put_u8(&mut b, OP_UPSERT)?;
++    codec::put_u64(&mut b, seq)?;
++    codec::put_u32(&mut b, codec::len_u32(points.len())?)?;
++    for p in points {
++        codec::put_u64(&mut b, p.id)?;
++        codec::put_u32(&mut b, codec::len_u32(p.vector.len())?)?;
++        codec::put_f32s(&mut b, &p.vector)?;
++        match &p.payload {
++            Some(payload) => codec::put_bytes(&mut b, &serde_json::to_vec(payload)?)?,
++            None => codec::put_u32(&mut b, 0)?,
++        }
++    }
++    frame(b)
++}
++
++pub fn encode_delete(seq: u64, ids: &[u64]) -> io::Result<Vec<u8>> {
++    let mut b = Vec::new();
++    codec::put_u8(&mut b, OP_DELETE)?;
++    codec::put_u64(&mut b, seq)?;
++    codec::put_u32(&mut b, codec::len_u32(ids.len())?)?;
++    for id in ids {
++        codec::put_u64(&mut b, *id)?;
++    }
++    frame(b)
++}
++
++fn decode_body(mut b: &[u8]) -> io::Result<Record> {
++    let bad = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_string());
++    let op = codec::get_u8(&mut b)?;
++    let seq = codec::get_u64(&mut b)?;
++    let count = codec::get_u32(&mut b)? as usize;
++    let op = match op {
++        OP_UPSERT => {
++            let mut points = Vec::with_capacity(count.min(1 << 16));
++            for _ in 0..count {
++                let id = codec::get_u64(&mut b)?;
++                let dim = codec::get_u32(&mut b)? as usize;
++                if dim * 4 > b.len() {
++                    return Err(bad("vector longer than the record"));
++                }
++                let mut vector = Vec::new();
++                codec::get_f32s(&mut b, dim, &mut vector)?;
++                let payload = codec::get_bytes(&mut b, MAX_FRAME)?;
++                let payload = if payload.is_empty() { None } else { Some(serde_json::from_slice(&payload)?) };
++                points.push(Point { id, vector, payload });
++            }
++            Op::Upsert(points)
++        }
++        OP_DELETE => {
++            let mut ids = Vec::with_capacity(count.min(1 << 16));
++            for _ in 0..count {
++                ids.push(codec::get_u64(&mut b)?);
++            }
++            Op::Delete(ids)
++        }
++        other => return Err(bad(&format!("unknown operation {other}"))),
++    };
++    if !b.is_empty() {
++        return Err(bad("trailing bytes in record"));
++    }
++    Ok(Record { seq, op })
++}
++
++/// Splits a byte buffer into records. Returns the records, the length of the valid prefix, and
++/// whether something invalid followed it.
++pub fn decode_frames(buf: &[u8]) -> (Vec<(Record, usize)>, usize, bool) {
++    let mut out = Vec::new();
++    let mut pos = 0;
++    while pos < buf.len() {
++        if buf.len() - pos < 8 {
++            return (out, pos, true);
++        }
++        let len = u32::from_le_bytes(buf[pos..pos + 4].try_into().expect("4 bytes")) as usize;
++        let crc = u32::from_le_bytes(buf[pos + 4..pos + 8].try_into().expect("4 bytes"));
++        if len > MAX_FRAME || buf.len() - pos - 8 < len {
++            return (out, pos, true);
++        }
++        let body = &buf[pos + 8..pos + 8 + len];
++        if crc32fast::hash(body) != crc {
++            return (out, pos, true);
++        }
++        match decode_body(body) {
++            Ok(rec) => out.push((rec, pos)),
++            Err(_) => return (out, pos, true),
++        }
++        pos += 8 + len;
++    }
++    (out, pos, false)
++}
++
++/// The log file of one collection, with an in-memory index from sequence number to file offset.
++#[derive(Debug)]
++pub struct Wal {
++    path: PathBuf,
++    file: File,
++    len: u64,
++    index: Vec<(u64, u64)>,
++    unsynced: bool,
++}
++
++impl Wal {
++    /// Opens (or creates) the log and returns the records it holds, cutting off a torn tail.
++    pub fn open(path: &Path) -> Result<(Self, Vec<Record>)> {
++        // Not opened in append mode: Windows refuses to truncate a file opened that way.
++        let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
++        let mut buf = Vec::new();
++        BufReader::new(&mut file).read_to_end(&mut buf)?;
++        let (records, valid, torn) = decode_frames(&buf);
++        if torn {
++            tracing::warn!(
++                path = %path.display(),
++                kept = valid,
++                dropped = buf.len() - valid,
++                "write-ahead log ends with an incomplete or corrupt record; cutting it off"
++            );
++            file.set_len(valid as u64)?;
++            file.sync_data()?;
++        }
++        let mut last = 0;
++        for (r, _) in &records {
++            if r.seq <= last {
++                return Err(Error::Corrupt {
++                    path: path.into(),
++                    reason: "sequence numbers out of order".into(),
++                });
++            }
++            last = r.seq;
++        }
++        let index = records.iter().map(|(r, off)| (r.seq, *off as u64)).collect();
++        file.seek(SeekFrom::End(0))?;
++        let wal = Self { path: path.into(), file, len: valid as u64, index, unsynced: false };
++        Ok((wal, records.into_iter().map(|(r, _)| r).collect()))
++    }
++
++    pub fn len_bytes(&self) -> u64 {
++        self.len
++    }
++
++    pub fn first_seq(&self) -> Option<u64> {
++        self.index.first().map(|(s, _)| *s)
++    }
++
++    pub fn last_seq(&self) -> Option<u64> {
++        self.index.last().map(|(s, _)| *s)
++    }
++
++    /// Appends an encoded frame for `seq`. The data reaches the operating system at once (it
++    /// survives a crash of the process); call [`Wal::sync`] to survive a power loss.
++    pub fn append(&mut self, seq: u64, frame: &[u8]) -> Result<()> {
++        if self.last_seq().is_some_and(|last| seq <= last) {
++            return Err(Error::Invalid(format!("sequence {seq} is not after the last one in the log")));
++        }
++        self.file.write_all(frame)?;
++        self.index.push((seq, self.len));
++        self.len += frame.len() as u64;
++        self.unsynced = true;
++        Ok(())
++    }
++
++    pub fn sync(&mut self) -> Result<()> {
++        if self.unsynced {
++            self.file.sync_data()?;
++            self.unsynced = false;
++        }
++        Ok(())
++    }
++
++    /// Raw frames of every record after `after`, up to about `max_bytes` (at least one frame).
++    pub fn frames_after(&self, after: u64, max_bytes: usize) -> Result<Vec<u8>> {
++        let start = self.index.partition_point(|(s, _)| *s <= after);
++        if start == self.index.len() {
++            return Ok(Vec::new());
++        }
++        let from = self.index[start].1;
++        let mut to = self.len;
++        // Stop at the first frame boundary past max_bytes.
++        if let Some((_, off)) = self.index[start + 1..].iter().find(|(_, off)| off - from > max_bytes as u64)
++        {
++            to = *off;
++        }
++        let mut f = File::open(&self.path)?;
++        f.seek(SeekFrom::Start(from))?;
++        let mut buf = vec![0u8; (to - from) as usize];
++        f.read_exact(&mut buf)?;
++        Ok(buf)
++    }
++
++    /// Replaces the log with only the records after `after` (called once a snapshot holds the rest).
++    pub fn compact(&mut self, after: u64) -> Result<()> {
++        let keep = self.frames_after(after, usize::MAX)?;
++        let tmp = self.path.with_extension("log.tmp");
++        {
++            let mut f = File::create(&tmp)?;
++            f.write_all(&keep)?;
++            f.sync_all()?;
++        }
++        // Windows cannot replace a file that is open here: swap the handle for the new file's.
++        let placeholder = File::open(&tmp)?;
++        drop(std::mem::replace(&mut self.file, placeholder));
++        std::fs::rename(&tmp, &self.path)?;
++        let (fresh, records) = Wal::open(&self.path)?;
++        debug_assert!(records.iter().all(|r| r.seq > after));
++        *self = fresh;
++        Ok(())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use serde_json::json;
++
++    fn points(ids: &[u64]) -> Vec<Point> {
++        ids.iter()
++            .map(|id| Point {
++                id: *id,
++                vector: vec![*id as f32, 0.5],
++                payload: json!({"n": id}).as_object().cloned(),
++            })
++            .collect()
++    }
++
++    fn write(wal: &mut Wal, seq: u64, frame: Vec<u8>) {
++        wal.append(seq, &frame).unwrap();
++    }
++
++    #[test]
++    fn records_survive_reopen() {
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("wal.log");
++        let (mut wal, recs) = Wal::open(&path).unwrap();
++        assert!(recs.is_empty());
++        write(&mut wal, 1, encode_upsert(1, &points(&[1, 2])).unwrap());
++        write(&mut wal, 2, encode_delete(2, &[1]).unwrap());
++        wal.sync().unwrap();
++        drop(wal);
++        let (wal, recs) = Wal::open(&path).unwrap();
++        assert_eq!(
++            recs,
++            vec![
++                Record { seq: 1, op: Op::Upsert(points(&[1, 2])) },
++                Record { seq: 2, op: Op::Delete(vec![1]) },
++            ]
++        );
++        assert_eq!((wal.first_seq(), wal.last_seq()), (Some(1), Some(2)));
++    }
++
++    #[test]
++    fn torn_tail_is_cut_off() {
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("wal.log");
++        let (mut wal, _) = Wal::open(&path).unwrap();
++        write(&mut wal, 1, encode_upsert(1, &points(&[1])).unwrap());
++        let good_len = wal.len_bytes();
++        let second = encode_upsert(2, &points(&[2])).unwrap();
++        wal.file.write_all(&second[..second.len() - 3]).unwrap(); // crash mid-write
++        drop(wal);
++        let (mut wal, recs) = Wal::open(&path).unwrap();
++        assert_eq!(recs.len(), 1);
++        assert_eq!(std::fs::metadata(&path).unwrap().len(), good_len);
++        write(&mut wal, 2, second); // the log is usable again
++        drop(wal);
++        assert_eq!(Wal::open(&path).unwrap().1.len(), 2);
++    }
++
++    #[test]
++    fn corrupt_record_ends_the_log() {
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("wal.log");
++        let (mut wal, _) = Wal::open(&path).unwrap();
++        write(&mut wal, 1, encode_delete(1, &[5]).unwrap());
++        write(&mut wal, 2, encode_delete(2, &[6]).unwrap());
++        drop(wal);
++        let mut bytes = std::fs::read(&path).unwrap();
++        let last = bytes.len() - 1;
++        bytes[last] ^= 0xFF;
++        std::fs::write(&path, bytes).unwrap();
++        assert_eq!(Wal::open(&path).unwrap().1, vec![Record { seq: 1, op: Op::Delete(vec![5]) }]);
++    }
++
++    #[test]
++    fn frames_after_and_compact() {
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("wal.log");
++        let (mut wal, _) = Wal::open(&path).unwrap();
++        for seq in 1..=5 {
++            write(&mut wal, seq, encode_delete(seq, &[seq]).unwrap());
++        }
++        let (recs, _, torn) = decode_frames(&wal.frames_after(3, usize::MAX).unwrap());
++        assert!(!torn);
++        assert_eq!(recs.iter().map(|(r, _)| r.seq).collect::<Vec<_>>(), [4, 5]);
++        let one = decode_frames(&wal.frames_after(0, 1).unwrap()).0;
++        assert_eq!(one.len(), 1, "max_bytes still returns one frame");
++        assert!(wal.frames_after(5, 100).unwrap().is_empty());
++        assert!(wal.append(5, &encode_delete(5, &[1]).unwrap()).is_err());
++
++        wal.compact(3).unwrap();
++        assert_eq!((wal.first_seq(), wal.last_seq()), (Some(4), Some(5)));
++        write(&mut wal, 6, encode_delete(6, &[6]).unwrap());
++        drop(wal);
++        let seqs: Vec<u64> = Wal::open(&path).unwrap().1.iter().map(|r| r.seq).collect();
++        assert_eq!(seqs, [4, 5, 6]);
++    }
++}

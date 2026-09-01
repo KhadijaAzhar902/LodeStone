@@ -1,0 +1,163 @@
+Subject: [PATCH 0016/0040] Protect the API with an optional key
+
+Date: 7 October
+
+With LODESTONE_API_KEY set, every /v1 request needs Authorization: Bearer <key>. The key
+is compared in constant time. /healthz and /metrics stay open for probes and scrapers.
+
+---
+ crates/lodestone-server/src/api.rs          | 25 +++++++++++++++++++++++--
+ crates/lodestone-server/src/config.rs       |  3 +++
+ crates/lodestone-server/src/lib.rs          |  6 +++++-
+ crates/lodestone-server/tests/api.rs        | 10 ++++++++++
+ crates/lodestone-server/tests/common/mod.rs | 10 +++++++++-
+ 5 files changed, 50 insertions(+), 4 deletions(-)
+
+diff --git a/crates/lodestone-server/src/api.rs b/crates/lodestone-server/src/api.rs
+index d5d5da6..4f033ba 100644
+--- a/crates/lodestone-server/src/api.rs
++++ b/crates/lodestone-server/src/api.rs
+@@ -4,7 +4,7 @@ use std::sync::Arc;
+ use std::time::Instant;
+ 
+ use axum::extract::{DefaultBodyLimit, MatchedPath, Path, Request, State};
+-use axum::http::{StatusCode, header};
++use axum::http::{HeaderMap, StatusCode, header};
+ use axum::middleware::{self, Next};
+ use axum::response::{IntoResponse, Response};
+ use axum::routing::{get, post, put};
+@@ -25,6 +25,7 @@ pub const MAX_BATCH: usize = 10_000;
+ pub struct AppState {
+     pub engine: Arc<Engine>,
+     pub metrics: Metrics,
++    pub api_key: Option<String>,
+ }
+ 
+ type Shared = State<Arc<AppState>>;
+@@ -50,7 +51,8 @@ pub fn router(state: Arc<AppState>, max_body_bytes: usize) -> Router {
+         .route("/v1/collections/{name}/search/text", post(text_search))
+         .route("/v1/collections/{name}/search/hybrid", post(hybrid_search))
+         .route("/v1/collections/{name}/snapshot", post(snapshot))
+-        .route("/v1/collections/{name}/optimize", post(optimize));
++        .route("/v1/collections/{name}/optimize", post(optimize))
++        .route_layer(middleware::from_fn_with_state(state.clone(), require_key));
+     Router::new()
+         .route("/healthz", get(|| async { "ok" }))
+         .route("/metrics", get(metrics))
+@@ -71,6 +73,25 @@ async fn track(State(s): Shared, req: Request, next: Next) -> Response {
+     resp
+ }
+ 
++/// Compares in constant time, so response timing does not reveal how much of a key matched.
++pub fn same_key(a: &str, b: &str) -> bool {
++    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
++}
++
++pub fn bearer(headers: &HeaderMap) -> Option<&str> {
++    headers.get(header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ")
++}
++
++async fn require_key(State(s): Shared, req: Request, next: Next) -> Response {
++    if let Some(key) = &s.api_key {
++        if !bearer(req.headers()).is_some_and(|got| same_key(got, key)) {
++            return ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized", "missing or wrong API key")
++                .into_response();
++        }
++    }
++    next.run(req).await
++}
++
+ async fn metrics(State(s): Shared) -> Response {
+     let gauges: Vec<CollectionGauges> = s
+         .engine
+diff --git a/crates/lodestone-server/src/config.rs b/crates/lodestone-server/src/config.rs
+index 807afb1..fc3392a 100644
+--- a/crates/lodestone-server/src/config.rs
++++ b/crates/lodestone-server/src/config.rs
+@@ -8,6 +8,7 @@ use std::path::PathBuf;
+ pub struct Config {
+     pub listen: SocketAddr,
+     pub data_dir: PathBuf,
++    pub api_key: Option<String>,
+     pub max_body_bytes: usize,
+     pub log_json: bool,
+ }
+@@ -34,6 +35,7 @@ impl Config {
+         Ok(Self {
+             listen: parse(vars, "LODESTONE_LISTEN", SocketAddr::from(([0, 0, 0, 0], 7700)))?,
+             data_dir: PathBuf::from(get("LODESTONE_DATA_DIR").unwrap_or("./data")),
++            api_key: get("LODESTONE_API_KEY").map(str::to_string),
+             max_body_bytes: parse::<usize>(vars, "LODESTONE_MAX_BODY_MB", 64)?.max(1) << 20,
+             log_json,
+         })
+@@ -52,6 +54,7 @@ mod tests {
+     fn defaults() {
+         let c = Config::from_vars(&vars(&[])).unwrap();
+         assert_eq!(c.listen.port(), 7700);
++        assert!(c.api_key.is_none());
+     }
+ 
+     #[test]
+diff --git a/crates/lodestone-server/src/lib.rs b/crates/lodestone-server/src/lib.rs
+index fa910ef..d1e7c79 100644
+--- a/crates/lodestone-server/src/lib.rs
++++ b/crates/lodestone-server/src/lib.rs
+@@ -24,6 +24,10 @@ pub async fn build(cfg: &Config) -> Result<App, Box<dyn std::error::Error + Send
+     let dir = cfg.data_dir.clone();
+     let engine =
+         Arc::new(tokio::task::spawn_blocking(move || Engine::open(&dir, EngineOptions::default())).await??);
+-    let state = Arc::new(AppState { engine: engine.clone(), metrics: Default::default() });
++    let state = Arc::new(AppState {
++        engine: engine.clone(),
++        metrics: Default::default(),
++        api_key: cfg.api_key.clone(),
++    });
+     Ok(App { router: api::router(state, cfg.max_body_bytes), engine })
+ }
+diff --git a/crates/lodestone-server/tests/api.rs b/crates/lodestone-server/tests/api.rs
+index bfaef69..8882b4e 100644
+--- a/crates/lodestone-server/tests/api.rs
++++ b/crates/lodestone-server/tests/api.rs
+@@ -155,3 +155,13 @@ async fn errors_are_reported_clearly() {
+         .unwrap();
+     assert_eq!(resp.status().as_u16(), 400);
+ }
++
++#[tokio::test]
++async fn api_key_protects_everything_but_health_and_metrics() {
++    let dir = tempfile::tempdir().unwrap();
++    let node = Node::start(dir.path(), "n", &[("LODESTONE_API_KEY", "s3cret")]).await;
++    assert_eq!(Api::new(&node.url).get("/v1/collections").await.0, 401);
++    assert_eq!(Api::with_key(&node.url, "wrong").get("/v1/collections").await.0, 401);
++    assert_eq!(Api::with_key(&node.url, "s3cret").get("/v1/collections").await.0, 200);
++    assert_eq!(Api::new(&node.url).get("/healthz").await.0, 200);
++}
+diff --git a/crates/lodestone-server/tests/common/mod.rs b/crates/lodestone-server/tests/common/mod.rs
+index a6ca4ab..80fb115 100644
+--- a/crates/lodestone-server/tests/common/mod.rs
++++ b/crates/lodestone-server/tests/common/mod.rs
+@@ -82,15 +82,23 @@ impl Drop for Node {
+ pub struct Api {
+     pub client: reqwest::Client,
+     pub base: String,
++    pub key: Option<String>,
+ }
+ 
+ impl Api {
+     pub fn new(base: &str) -> Api {
+-        Api { client: reqwest::Client::new(), base: base.into() }
++        Api { client: reqwest::Client::new(), base: base.into(), key: None }
++    }
++
++    pub fn with_key(base: &str, key: &str) -> Api {
++        Api { key: Some(key.into()), ..Api::new(base) }
+     }
+ 
+     pub async fn call(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> (u16, Value) {
+         let mut req = self.client.request(method, format!("{}{path}", self.base));
++        if let Some(k) = &self.key {
++            req = req.bearer_auth(k);
++        }
+         if let Some(b) = body {
+             req = req.json(&b);
+         }

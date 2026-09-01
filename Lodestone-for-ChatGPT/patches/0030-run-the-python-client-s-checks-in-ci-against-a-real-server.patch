@@ -1,0 +1,41 @@
+Subject: [PATCH 0030/0040] Run the Python client's checks in CI against a real server
+
+Date: 7 November
+
+ruff, mypy, and the unit tests plus the live test against a freshly built server.
+
+---
+ .github/workflows/ci.yml | 20 ++++++++++++++++++++
+ 1 file changed, 20 insertions(+)
+
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index 4f47c70..63877d5 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -21,6 +21,26 @@ jobs:
+       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+       - run: cargo test --workspace --locked
+ 
++  python-client:
++    runs-on: ubuntu-latest
++    defaults:
++      run:
++        working-directory: clients/python
++    steps:
++      - uses: actions/checkout@v4
++      - uses: dtolnay/rust-toolchain@stable
++      - uses: Swatinem/rust-cache@v2
++      - uses: astral-sh/setup-uv@v6
++      - run: uv venv --python 3.13 && uv pip install -e ".[dev]"
++      - run: .venv/bin/ruff check . && .venv/bin/ruff format --check .
++      - run: .venv/bin/mypy
++      - name: Unit tests, then the live test against a real server
++        run: |
++          cargo build --locked -p lodestone-server
++          LODESTONE_LISTEN=127.0.0.1:7700 LODESTONE_DATA_DIR=$RUNNER_TEMP/data ../../target/debug/lodestone &
++          for i in $(seq 50); do curl -sf localhost:7700/readyz && break; sleep 0.2; done
++          LODESTONE_TEST_URL=http://127.0.0.1:7700 .venv/bin/pytest -q
++
+   docker:
+     runs-on: ubuntu-latest
+     steps:

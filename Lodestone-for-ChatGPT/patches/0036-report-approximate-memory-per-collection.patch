@@ -1,0 +1,233 @@
+Subject: [PATCH 0036/0040] Report approximate memory per collection
+
+Date: 23 November
+
+Collection info, /metrics and the ann benchmark now show an estimate of the memory held by
+vectors, graph links and ids, which is what grows with the number of points. Payload
+contents and the keyword index are not counted.
+
+---
+ crates/lodestone-bench/src/main.rs      |  7 +++++++
+ crates/lodestone-core/src/collection.rs | 18 +++++++++++++++++-
+ crates/lodestone-core/src/hnsw.rs       | 10 ++++++++++
+ crates/lodestone-core/src/vectors.rs    |  4 ++++
+ crates/lodestone-server/src/api.rs      |  1 +
+ crates/lodestone-server/src/metrics.rs  | 17 ++++++++++++++---
+ docs/api.md                             |  6 ++++--
+ docs/operations.md                      |  1 +
+ 8 files changed, 58 insertions(+), 6 deletions(-)
+
+diff --git a/crates/lodestone-bench/src/main.rs b/crates/lodestone-bench/src/main.rs
+index 6328241..07462ea 100644
+--- a/crates/lodestone-bench/src/main.rs
++++ b/crates/lodestone-bench/src/main.rs
+@@ -110,6 +110,13 @@ fn ann(opts: &HashMap<String, String>) {
+         params.m,
+         params.ef_construction
+     );
++    let memory = coll.info().memory_bytes;
++    println!(
++        "index memory: {:.1} MiB ({:.0} bytes per vector, {} of them raw vector data)",
++        memory as f64 / (1024.0 * 1024.0),
++        memory as f64 / ds.base.len() as f64,
++        ds.dim * 4
++    );
+ 
+     // Ground truth: shipped with the dataset, or computed by exact search on all threads.
+     let truth: Vec<Vec<u64>> = match &ds.truth {
+diff --git a/crates/lodestone-core/src/collection.rs b/crates/lodestone-core/src/collection.rs
+index 22134d1..8355c43 100644
+--- a/crates/lodestone-core/src/collection.rs
++++ b/crates/lodestone-core/src/collection.rs
+@@ -128,6 +128,9 @@ pub struct CollectionInfo {
+     /// Old versions of updated or deleted points still held until the next optimize.
+     pub deleted: usize,
+     pub text_documents: usize,
++    /// Approximate memory of vectors, graph and ids. Payload contents and the keyword index
++    /// are not counted.
++    pub memory_bytes: usize,
+     pub config: CollectionConfig,
+ }
+ 
+@@ -182,10 +185,20 @@ impl Collection {
+             points: self.offsets.len(),
+             deleted: self.deleted.len(),
+             text_documents: self.text.as_ref().map_or(0, TextIndex::docs),
++            memory_bytes: self.memory_bytes(),
+             config: self.config.clone(),
+         }
+     }
+ 
++    fn memory_bytes(&self) -> usize {
++        self.vectors.memory_bytes()
++            + self.index.memory_bytes()
++            + self.ids.capacity() * size_of::<u64>()
++            + self.payloads.capacity() * size_of::<Option<Payload>>()
++            + self.offsets.capacity() * (size_of::<(u64, u32)>() + 1)
++            + self.deleted.words().len() * 8
++    }
++
+     fn check_vector(&self, id: u64, v: &[f32]) -> Result<()> {
+         if v.len() != self.config.dim {
+             return Err(Error::Dimension { expected: self.config.dim, got: v.len() });
+@@ -562,6 +575,7 @@ mod tests {
+     #[test]
+     fn upsert_replaces_and_delete_removes() {
+         let mut c = circle(100);
++        assert!(c.info().memory_bytes > 100 * (2 * 4 + 8));
+         // Between points 49 and 50, closer to the query than either.
+         let moved = point(0, vec![-1.0, 0.02], json!({"text": "moved"}));
+         c.apply_upsert(&[moved]);
+@@ -660,7 +674,9 @@ mod tests {
+         c.write_snapshot(&mut buf, 77).unwrap();
+         let (back, seq) = Collection::read_snapshot(buf.as_slice(), c.config.clone()).unwrap();
+         assert_eq!(seq, 77);
+-        assert_eq!(back.info(), c.info());
++        // Allocations are exact after loading, so only the memory estimate may differ.
++        let without_memory = |i: CollectionInfo| CollectionInfo { memory_bytes: 0, ..i };
++        assert_eq!(without_memory(back.info()), without_memory(c.info()));
+         assert_eq!(back.get(10), c.get(10));
+         let r = req(vec![0.2, 0.9], 10);
+         assert_eq!(back.search(&r).unwrap(), c.search(&r).unwrap());
+diff --git a/crates/lodestone-core/src/hnsw.rs b/crates/lodestone-core/src/hnsw.rs
+index 81d99e3..539cb8e 100644
+--- a/crates/lodestone-core/src/hnsw.rs
++++ b/crates/lodestone-core/src/hnsw.rs
+@@ -158,6 +158,15 @@ impl Hnsw {
+         self.links.is_empty()
+     }
+ 
++    /// Approximate heap memory of the graph: link lists and their bookkeeping.
++    pub fn memory_bytes(&self) -> usize {
++        let per_list = size_of::<Vec<u32>>();
++        self.links
++            .iter()
++            .map(|node| per_list + node.iter().map(|l| per_list + l.capacity() * 4).sum::<usize>())
++            .sum()
++    }
++
+     fn max_links(&self, layer: usize) -> usize {
+         if layer == 0 { self.params.m * 2 } else { self.params.m }
+     }
+@@ -482,6 +491,7 @@ mod tests {
+         let data = clustered(2000, 8, 5);
+         let (_, index) = build(&data, Metric::L2);
+         // At least one list per node plus a few links each.
++        assert!(index.memory_bytes() > 2000 * (size_of::<Vec<u32>>() * 2 + 4 * 4));
+         for node in &index.links {
+             for (layer, ids) in node.iter().enumerate() {
+                 assert!(ids.len() <= index.max_links(layer));
+diff --git a/crates/lodestone-core/src/vectors.rs b/crates/lodestone-core/src/vectors.rs
+index 8f185a5..5c89eb5 100644
+--- a/crates/lodestone-core/src/vectors.rs
++++ b/crates/lodestone-core/src/vectors.rs
+@@ -27,6 +27,10 @@ impl Vectors {
+         self.data.is_empty()
+     }
+ 
++    pub fn memory_bytes(&self) -> usize {
++        self.data.capacity() * 4
++    }
++
+     pub fn raw(&self) -> &[f32] {
+         &self.data
+     }
+diff --git a/crates/lodestone-server/src/api.rs b/crates/lodestone-server/src/api.rs
+index 8dac927..2df0f5a 100644
+--- a/crates/lodestone-server/src/api.rs
++++ b/crates/lodestone-server/src/api.rs
+@@ -139,6 +139,7 @@ async fn metrics(State(s): Shared) -> Response {
+                 deleted: i.info.deleted,
+                 wal_bytes: i.wal_bytes,
+                 seq: i.seq,
++                memory_bytes: i.info.memory_bytes,
+             }
+         })
+         .collect();
+diff --git a/crates/lodestone-server/src/metrics.rs b/crates/lodestone-server/src/metrics.rs
+index 73d3778..501e740 100644
+--- a/crates/lodestone-server/src/metrics.rs
++++ b/crates/lodestone-server/src/metrics.rs
+@@ -33,6 +33,7 @@ pub struct CollectionGauges {
+     pub deleted: usize,
+     pub wal_bytes: u64,
+     pub seq: u64,
++    pub memory_bytes: usize,
+ }
+ 
+ impl Metrics {
+@@ -93,13 +94,16 @@ impl Metrics {
+                 h.count
+             );
+         }
+-        let gauges: [Gauge; 4] = [
++        let gauges: [Gauge; 5] = [
+             ("lodestone_collection_points", "Live points.", |c| c.points as u64),
+             ("lodestone_collection_deleted_points", "Old point versions awaiting optimize.", |c| {
+                 c.deleted as u64
+             }),
+             ("lodestone_collection_wal_bytes", "Size of the write-ahead log.", |c| c.wal_bytes),
+             ("lodestone_collection_seq", "Last applied sequence number.", |c| c.seq),
++            ("lodestone_collection_memory_bytes", "Approximate memory of vectors, graph and ids.", |c| {
++                c.memory_bytes as u64
++            }),
+         ];
+         for (name, help, value) in gauges {
+             let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} gauge");
+@@ -136,8 +140,14 @@ mod tests {
+         m.observe("/v1/collections/{name}/search", 200, Duration::from_secs(30));
+         m.observe("/v1/collections/{name}/search", 400, Duration::from_micros(10));
+         m.set_lag("docs", 4);
+-        let gauges =
+-            [CollectionGauges { name: "docs".into(), points: 10, deleted: 1, wal_bytes: 99, seq: 7 }];
++        let gauges = [CollectionGauges {
++            name: "docs".into(),
++            points: 10,
++            deleted: 1,
++            wal_bytes: 99,
++            seq: 7,
++            memory_bytes: 4096,
++        }];
+         let text = m.render(&gauges, true);
+         assert!(text.contains(
+             "lodestone_http_requests_total{route=\"/v1/collections/{name}/search\",status=\"200\"} 2"
+@@ -145,6 +155,7 @@ mod tests {
+         assert!(text.contains("le=\"0.005\"} 2"), "{text}"); // 10µs and 3ms
+         assert!(text.contains("le=\"+Inf\"} 3"));
+         assert!(text.contains("lodestone_collection_points{collection=\"docs\"} 10"));
++        assert!(text.contains("lodestone_collection_memory_bytes{collection=\"docs\"} 4096"));
+         assert!(text.contains("lodestone_replication_lag_records{collection=\"docs\"} 4"));
+         assert!(!m.render(&gauges, false).contains("replication"));
+     }
+diff --git a/docs/api.md b/docs/api.md
+index 4af1753..d463871 100644
+--- a/docs/api.md
++++ b/docs/api.md
+@@ -33,11 +33,13 @@ candidate list while inserting. Names: 1-64 letters, digits, `_` or `-`. Answers
+ 
+ ```http
+ GET    /v1/collections            → {"collections": [{"name", "points", "dim", "metric"}]}
+-GET    /v1/collections/{name}     → {"name", "points", "deleted", "text_documents", "config", "seq", "snapshot_seq", "wal_bytes"}
++GET    /v1/collections/{name}     → {"name", "points", "deleted", "text_documents", "config", "memory_bytes", "seq", "snapshot_seq", "wal_bytes"}
+ DELETE /v1/collections/{name}     → {"dropped": name}
+ ```
+ 
+-`deleted` counts old versions of updated or deleted points kept until `optimize`.
++`deleted` counts old versions of updated or deleted points kept until `optimize`. `memory_bytes`
++estimates the memory held by vectors, graph links and ids; payload contents and the keyword index
++are not counted.
+ 
+ ## Points
+ 
+diff --git a/docs/operations.md b/docs/operations.md
+index ba01e1e..f6f2a3f 100644
+--- a/docs/operations.md
++++ b/docs/operations.md
+@@ -81,6 +81,7 @@ stop writes to the old leader, wait until the lag is 0, restart the follower wit
+ | `lodestone_collection_deleted_points{collection}` | dead entries awaiting optimize |
+ | `lodestone_collection_wal_bytes{collection}` | log size since the last snapshot |
+ | `lodestone_collection_seq{collection}` | last applied sequence number |
++| `lodestone_collection_memory_bytes{collection}` | estimated vectors + graph memory, without payloads |
+ | `lodestone_replication_lag_records{collection}` | follower only |
+ | `lodestone_replication_errors_total` | follower only |
+ 

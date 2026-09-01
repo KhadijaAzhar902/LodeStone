@@ -1,0 +1,660 @@
+Subject: [PATCH 0023/0040] Add a router that shards collections across nodes
+
+Date: 20 October
+
+LODESTONE_ROLE=router with LODESTONE_SHARDS: points go to a shard by a hash of their id,
+searches fan out to all shards in parallel and the best k are merged. Hybrid search merges
+the vector and keyword lists first and fuses them at the router. A shard that is down gives
+502, or 503 from /readyz.
+
+---
+ crates/lodestone-server/src/cluster.rs  | 427 ++++++++++++++++++++++++++++++++
+ crates/lodestone-server/src/config.rs   |  25 +-
+ crates/lodestone-server/src/lib.rs      |  15 +-
+ crates/lodestone-server/src/main.rs     |   8 +-
+ crates/lodestone-server/tests/router.rs |  78 ++++++
+ 5 files changed, 544 insertions(+), 9 deletions(-)
+
+diff --git a/crates/lodestone-server/src/cluster.rs b/crates/lodestone-server/src/cluster.rs
+new file mode 100644
+index 0000000..f85830c
+--- /dev/null
++++ b/crates/lodestone-server/src/cluster.rs
+@@ -0,0 +1,427 @@
++//! Router: one endpoint in front of several shards.
++//!
++//! Each point lives on exactly one shard, chosen by a hash of its id, so writes and point
++//! lookups go to one shard. Searches go to every shard in parallel and the router keeps the best
++//! `k` results. Collection settings are sent to all shards. Each shard is a normal leader (with
++//! its own followers if wanted) and does not know it is part of a cluster.
++//!
++//! Keyword scores are computed per shard, so BM25 statistics are per shard too; with points
++//! spread by hash the shards' statistics are close and the merged ranking is a good approximation.
++//! Hybrid search fuses the merged vector and keyword lists here, not per shard.
++
++use std::collections::HashMap;
++use std::sync::Arc;
++use std::time::{Duration, Instant};
++
++use axum::extract::{DefaultBodyLimit, MatchedPath, Path, Request, State};
++use axum::http::{Method, StatusCode, header};
++use axum::middleware::{self, Next};
++use axum::response::{IntoResponse, Response};
++use axum::routing::{get, post, put};
++use axum::{Json, Router};
++use serde_json::{Value, json};
++
++use crate::api::{MAX_BATCH, bearer, same_key};
++use crate::error::{ApiError, JsonBody};
++use crate::metrics::Metrics;
++
++pub struct ClusterState {
++    shards: Vec<String>,
++    client: reqwest::Client,
++    api_key: Option<String>,
++    metrics: Metrics,
++}
++
++type Shared = State<Arc<ClusterState>>;
++
++/// The shard holding point `id` (splitmix64, so sequential ids spread evenly).
++pub fn shard_of(id: u64, shards: usize) -> usize {
++    let mut z = id.wrapping_add(0x9E37_79B9_7F4A_7C15);
++    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
++    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
++    z ^= z >> 31;
++    (z % shards as u64) as usize
++}
++
++impl ClusterState {
++    pub fn new(shards: Vec<String>, api_key: Option<String>) -> Self {
++        let client = reqwest::Client::builder()
++            .timeout(Duration::from_secs(120))
++            .connect_timeout(Duration::from_secs(5))
++            .build()
++            .expect("HTTP client");
++        Self { shards, client, api_key, metrics: Metrics::default() }
++    }
++
++    /// Sends one request to one shard; shard errors keep their status and message.
++    async fn call(
++        &self,
++        shard: usize,
++        method: Method,
++        path: &str,
++        body: Option<&Value>,
++    ) -> Result<Value, ApiError> {
++        let url = format!("{}{path}", self.shards[shard]);
++        let mut req = self.client.request(method, &url);
++        if let Some(key) = &self.api_key {
++            req = req.bearer_auth(key);
++        }
++        if let Some(b) = body {
++            req = req.json(b);
++        }
++        let resp = req.send().await.map_err(|e| {
++            ApiError::new(StatusCode::BAD_GATEWAY, "shard_unavailable", format!("shard {shard} ({url}): {e}"))
++        })?;
++        let status = resp.status();
++        let value: Value = resp.json().await.map_err(|e| {
++            ApiError::new(
++                StatusCode::BAD_GATEWAY,
++                "shard_unavailable",
++                format!("shard {shard}: unreadable answer: {e}"),
++            )
++        })?;
++        if status.is_success() {
++            return Ok(value);
++        }
++        let message = value["error"]["message"].as_str().unwrap_or("request failed");
++        let status = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
++        Err(ApiError::new(status, "shard_error", format!("shard {shard}: {message}")))
++    }
++
++    /// Sends the same request to every shard at once.
++    async fn all(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Vec<Value>, ApiError> {
++        let calls = (0..self.shards.len()).map(|i| self.call(i, method.clone(), path, body));
++        futures_join_all(calls).await.into_iter().collect()
++    }
++}
++
++/// Polls futures concurrently on the current task (avoids a dependency for `join_all`).
++async fn futures_join_all<F: std::future::Future>(futures: impl Iterator<Item = F>) -> Vec<F::Output> {
++    let mut set = Vec::new();
++    for f in futures {
++        set.push(Box::pin(f));
++    }
++    let mut out: Vec<Option<F::Output>> = (0..set.len()).map(|_| None).collect();
++    std::future::poll_fn(|cx| {
++        let mut pending = false;
++        for (i, f) in set.iter_mut().enumerate() {
++            if out[i].is_none() {
++                match f.as_mut().poll(cx) {
++                    std::task::Poll::Ready(v) => out[i] = Some(v),
++                    std::task::Poll::Pending => pending = true,
++                }
++            }
++        }
++        if pending { std::task::Poll::Pending } else { std::task::Poll::Ready(()) }
++    })
++    .await;
++    out.into_iter().map(|v| v.expect("every future finished")).collect()
++}
++
++pub fn router(state: Arc<ClusterState>, max_body_bytes: usize) -> Router {
++    let v1 = Router::new()
++        .route("/v1/collections", get(list_collections))
++        .route("/v1/collections/{name}", put(create_collection).get(collection_info).delete(drop_collection))
++        .route("/v1/collections/{name}/points", put(upsert))
++        .route("/v1/collections/{name}/points/delete", post(delete_points))
++        .route("/v1/collections/{name}/points/{id}", get(get_point))
++        .route("/v1/collections/{name}/search", post(search))
++        .route("/v1/collections/{name}/search/text", post(text_search))
++        .route("/v1/collections/{name}/search/hybrid", post(hybrid_search))
++        .route("/v1/collections/{name}/snapshot", post(broadcast_post))
++        .route("/v1/collections/{name}/optimize", post(broadcast_post))
++        .route_layer(middleware::from_fn_with_state(state.clone(), require_key));
++    Router::new()
++        .route("/healthz", get(|| async { "ok" }))
++        .route("/readyz", get(readyz))
++        .route("/metrics", get(metrics))
++        .merge(v1)
++        .route_layer(middleware::from_fn_with_state(state.clone(), track))
++        .layer(DefaultBodyLimit::max(max_body_bytes))
++        .with_state(state)
++}
++
++async fn track(State(s): Shared, req: Request, next: Next) -> Response {
++    let route = req.extensions().get::<MatchedPath>().map(|p| p.as_str().to_string());
++    let started = Instant::now();
++    let resp = next.run(req).await;
++    if let Some(route) = route {
++        s.metrics.observe(&route, resp.status().as_u16(), started.elapsed());
++    }
++    resp
++}
++
++async fn require_key(State(s): Shared, req: Request, next: Next) -> Response {
++    if let Some(key) = &s.api_key {
++        if !bearer(req.headers()).is_some_and(|got| same_key(got, key)) {
++            return ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized", "missing or wrong API key")
++                .into_response();
++        }
++    }
++    next.run(req).await
++}
++
++/// Ready when every shard answers its own readiness check.
++async fn readyz(State(s): Shared) -> Response {
++    let checks = (0..s.shards.len()).map(|i| {
++        let url = format!("{}/readyz", s.shards[i]);
++        let client = s.client.clone();
++        async move { client.get(url).send().await.is_ok_and(|r| r.status().is_success()) }
++    });
++    let ok = futures_join_all(checks).await;
++    let body = json!({ "ready": ok.iter().all(|b| *b), "role": "router", "shards_ready": ok });
++    let status = if ok.iter().all(|b| *b) { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
++    (status, Json(body)).into_response()
++}
++
++async fn metrics(State(s): Shared) -> Response {
++    ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], s.metrics.render(&[], false)).into_response()
++}
++
++async fn list_collections(State(s): Shared) -> Result<Json<Value>, ApiError> {
++    let answers = s.all(Method::GET, "/v1/collections", None).await?;
++    let mut merged: Vec<Value> = answers[0]["collections"].as_array().cloned().unwrap_or_default();
++    for c in &mut merged {
++        let name = c["name"].clone();
++        let total: u64 = answers
++            .iter()
++            .flat_map(|a| a["collections"].as_array().into_iter().flatten())
++            .filter(|x| x["name"] == name)
++            .filter_map(|x| x["points"].as_u64())
++            .sum();
++        c["points"] = json!(total);
++    }
++    Ok(Json(json!({ "collections": merged })))
++}
++
++async fn create_collection(
++    State(s): Shared,
++    Path(name): Path<String>,
++    JsonBody(config): JsonBody<Value>,
++) -> Result<(StatusCode, Json<Value>), ApiError> {
++    let answers = s.all(Method::PUT, &format!("/v1/collections/{name}"), Some(&config)).await?;
++    Ok((StatusCode::CREATED, Json(answers[0].clone())))
++}
++
++async fn collection_info(State(s): Shared, Path(name): Path<String>) -> Result<Json<Value>, ApiError> {
++    let answers = s.all(Method::GET, &format!("/v1/collections/{name}"), None).await?;
++    let sum = |field: &str| answers.iter().filter_map(|a| a[field].as_u64()).sum::<u64>();
++    Ok(Json(json!({
++        "name": name,
++        "points": sum("points"),
++        "deleted": sum("deleted"),
++        "text_documents": sum("text_documents"),
++        "config": answers[0]["config"],
++        "shards": answers,
++    })))
++}
++
++async fn drop_collection(State(s): Shared, Path(name): Path<String>) -> Result<Json<Value>, ApiError> {
++    s.all(Method::DELETE, &format!("/v1/collections/{name}"), None).await?;
++    Ok(Json(json!({ "dropped": name })))
++}
++
++async fn broadcast_post(State(s): Shared, req: Request) -> Result<Json<Value>, ApiError> {
++    let path = req.uri().path().to_string();
++    let answers = s.all(Method::POST, &path, None).await?;
++    Ok(Json(json!({ "shards": answers })))
++}
++
++async fn upsert(
++    State(s): Shared,
++    Path(name): Path<String>,
++    JsonBody(body): JsonBody<Value>,
++) -> Result<Json<Value>, ApiError> {
++    let points =
++        body["points"].as_array().ok_or_else(|| ApiError::bad_request("expected {\"points\": [...]}"))?;
++    if points.len() > MAX_BATCH {
++        return Err(ApiError::bad_request(format!("send at most {MAX_BATCH} points per request")));
++    }
++    let mut parts: Vec<Vec<Value>> = vec![Vec::new(); s.shards.len()];
++    for p in points {
++        let id = p["id"].as_u64().ok_or_else(|| ApiError::bad_request("every point needs a numeric id"))?;
++        parts[shard_of(id, s.shards.len())].push(p.clone());
++    }
++    let path = format!("/v1/collections/{name}/points");
++    let calls = parts.into_iter().enumerate().filter(|(_, p)| !p.is_empty()).map(|(i, p)| {
++        let s = s.clone();
++        let path = path.clone();
++        async move { s.call(i, Method::PUT, &path, Some(&json!({ "points": p }))).await }
++    });
++    let answers: Vec<Value> = futures_join_all(calls).await.into_iter().collect::<Result<_, _>>()?;
++    let upserted: u64 = answers.iter().filter_map(|a| a["upserted"].as_u64()).sum();
++    Ok(Json(json!({ "upserted": upserted })))
++}
++
++async fn delete_points(
++    State(s): Shared,
++    Path(name): Path<String>,
++    JsonBody(body): JsonBody<Value>,
++) -> Result<Json<Value>, ApiError> {
++    let ids = body["ids"]
++        .as_array()
++        .and_then(|a| a.iter().map(Value::as_u64).collect::<Option<Vec<u64>>>())
++        .ok_or_else(|| ApiError::bad_request("expected {\"ids\": [numbers]}"))?;
++    let mut parts: Vec<Vec<u64>> = vec![Vec::new(); s.shards.len()];
++    for id in ids {
++        parts[shard_of(id, s.shards.len())].push(id);
++    }
++    let path = format!("/v1/collections/{name}/points/delete");
++    let calls = parts.into_iter().enumerate().filter(|(_, p)| !p.is_empty()).map(|(i, p)| {
++        let s = s.clone();
++        let path = path.clone();
++        async move { s.call(i, Method::POST, &path, Some(&json!({ "ids": p }))).await }
++    });
++    let answers: Vec<Value> = futures_join_all(calls).await.into_iter().collect::<Result<_, _>>()?;
++    let deleted: u64 = answers.iter().filter_map(|a| a["deleted"].as_u64()).sum();
++    Ok(Json(json!({ "deleted": deleted })))
++}
++
++async fn get_point(
++    State(s): Shared,
++    Path((name, id)): Path<(String, String)>,
++) -> Result<Json<Value>, ApiError> {
++    let n: u64 = id.parse().map_err(|_| ApiError::bad_request(format!("{id:?} is not a point id")))?;
++    let shard = shard_of(n, s.shards.len());
++    Ok(Json(s.call(shard, Method::GET, &format!("/v1/collections/{name}/points/{n}"), None).await?))
++}
++
++/// Best `k` hits over all shards' answers, highest score first.
++fn merge_hits(answers: &[Value], k: usize) -> Vec<Value> {
++    let mut hits: Vec<Value> =
++        answers.iter().flat_map(|a| a["hits"].as_array().cloned().unwrap_or_default()).collect();
++    hits.sort_by(|a, b| {
++        let (x, y) = (a["score"].as_f64().unwrap_or(f64::MIN), b["score"].as_f64().unwrap_or(f64::MIN));
++        y.total_cmp(&x).then(a["id"].as_u64().cmp(&b["id"].as_u64()))
++    });
++    hits.truncate(k);
++    hits
++}
++
++fn requested_k(body: &Value) -> usize {
++    body["k"].as_u64().map_or(10, |k| k as usize)
++}
++
++async fn fan_out(s: &ClusterState, path: &str, body: &Value) -> Result<Vec<Value>, ApiError> {
++    let started = Instant::now();
++    let answers = s.all(Method::POST, path, Some(body)).await?;
++    let hits = merge_hits(&answers, requested_k(body));
++    Ok(vec![json!({ "hits": hits, "took_ms": started.elapsed().as_secs_f64() * 1000.0 })])
++}
++
++async fn search(
++    State(s): Shared,
++    Path(name): Path<String>,
++    JsonBody(body): JsonBody<Value>,
++) -> Result<Json<Value>, ApiError> {
++    let mut out = fan_out(&s, &format!("/v1/collections/{name}/search"), &body).await?;
++    Ok(Json(out.remove(0)))
++}
++
++async fn text_search(
++    State(s): Shared,
++    Path(name): Path<String>,
++    JsonBody(body): JsonBody<Value>,
++) -> Result<Json<Value>, ApiError> {
++    let mut out = fan_out(&s, &format!("/v1/collections/{name}/search/text"), &body).await?;
++    Ok(Json(out.remove(0)))
++}
++
++/// Reciprocal rank fusion over the merged vector and keyword rankings.
++fn fuse(lists: &[&[Value]], k: usize) -> Vec<Value> {
++    let mut scores: HashMap<u64, (f64, Value)> = HashMap::new();
++    for list in lists {
++        for (rank, hit) in list.iter().enumerate() {
++            let Some(id) = hit["id"].as_u64() else { continue };
++            let entry = scores.entry(id).or_insert_with(|| (0.0, hit.clone()));
++            entry.0 += 1.0 / (60.0 + rank as f64 + 1.0);
++        }
++    }
++    let mut fused: Vec<(u64, f64, Value)> = scores.into_iter().map(|(id, (s, h))| (id, s, h)).collect();
++    fused.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
++    fused
++        .into_iter()
++        .take(k)
++        .map(|(id, score, hit)| {
++            let mut h = json!({ "id": id, "score": score });
++            if let Some(p) = hit.get("payload") {
++                h["payload"] = p.clone();
++            }
++            h
++        })
++        .collect()
++}
++
++async fn hybrid_search(
++    State(s): Shared,
++    Path(name): Path<String>,
++    JsonBody(body): JsonBody<Value>,
++) -> Result<Json<Value>, ApiError> {
++    let started = Instant::now();
++    let k = requested_k(&body);
++    let depth = (k * 4).max(40);
++    let mut vector_req = json!({ "vector": body["vector"], "k": depth });
++    let mut text_req = json!({ "query": body["query"], "k": depth });
++    for field in ["filter", "with_payload"] {
++        if let Some(v) = body.get(field) {
++            vector_req[field] = v.clone();
++            text_req[field] = v.clone();
++        }
++    }
++    if let Some(ef) = body.get("ef") {
++        vector_req["ef"] = ef.clone();
++    }
++    let (vector_path, text_path) =
++        (format!("/v1/collections/{name}/search"), format!("/v1/collections/{name}/search/text"));
++    let (by_vector, by_text) = tokio::join!(
++        s.all(Method::POST, &vector_path, Some(&vector_req)),
++        s.all(Method::POST, &text_path, Some(&text_req)),
++    );
++    let by_vector = merge_hits(&by_vector?, depth);
++    let by_text = merge_hits(&by_text?, depth);
++    let hits = fuse(&[&by_vector, &by_text], k);
++    Ok(Json(json!({ "hits": hits, "took_ms": started.elapsed().as_secs_f64() * 1000.0 })))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn ids_spread_evenly_over_shards() {
++        let mut counts = [0usize; 3];
++        for id in 0..30_000 {
++            counts[shard_of(id, 3)] += 1;
++        }
++        assert!(counts.iter().all(|c| (9_500..10_500).contains(c)), "{counts:?}");
++        assert_eq!(shard_of(42, 3), shard_of(42, 3));
++        assert_eq!(shard_of(42, 1), 0);
++    }
++
++    #[test]
++    fn merge_keeps_the_best_k_across_shards() {
++        let a = json!({ "hits": [{"id": 1, "score": 0.9}, {"id": 2, "score": 0.5}] });
++        let b = json!({ "hits": [{"id": 3, "score": 0.95}, {"id": 4, "score": 0.1}] });
++        let ids: Vec<u64> = merge_hits(&[a, b], 3).iter().map(|h| h["id"].as_u64().unwrap()).collect();
++        assert_eq!(ids, [3, 1, 2]);
++    }
++
++    #[test]
++    fn fusion_rewards_agreement_and_keeps_payloads() {
++        let v = [json!({"id": 1, "score": 0.9, "payload": {"t": "a"}}), json!({"id": 2, "score": 0.8})];
++        let t = [json!({"id": 2, "score": 7.0}), json!({"id": 3, "score": 5.0})];
++        let fused = fuse(&[&v, &t], 10);
++        assert_eq!(fused[0]["id"], 2);
++        assert_eq!(fused.iter().find(|h| h["id"] == 1).unwrap()["payload"]["t"], "a");
++        assert_eq!(fused.len(), 3);
++    }
++
++    #[tokio::test]
++    async fn join_all_returns_results_in_order() {
++        let futs = (0..5u64).map(|i| async move {
++            tokio::time::sleep(Duration::from_millis(10 * (5 - i))).await;
++            i
++        });
++        assert_eq!(futures_join_all(futs).await, [0, 1, 2, 3, 4]);
++    }
++}
+diff --git a/crates/lodestone-server/src/config.rs b/crates/lodestone-server/src/config.rs
+index 79bf6da..6b34c24 100644
+--- a/crates/lodestone-server/src/config.rs
++++ b/crates/lodestone-server/src/config.rs
+@@ -13,6 +13,8 @@ pub enum Role {
+     Leader,
+     /// Read-only copy of a leader, kept up to date by pulling its log.
+     Follower { leader: String },
++    /// Stateless front for several shards: spreads points by id and merges search results.
++    Router { shards: Vec<String> },
+ }
+ 
+ #[derive(Debug, Clone)]
+@@ -59,7 +61,19 @@ impl Config {
+                     .ok_or("LODESTONE_ROLE=follower needs LODESTONE_LEADER_URL")?;
+                 Role::Follower { leader: url("LODESTONE_LEADER_URL", leader)? }
+             }
+-            other => return Err(format!("LODESTONE_ROLE={other:?}: use leader or follower")),
++            "router" => {
++                let list = get("LODESTONE_SHARDS").ok_or("LODESTONE_ROLE=router needs LODESTONE_SHARDS")?;
++                let shards = list
++                    .split(',')
++                    .filter(|s| !s.trim().is_empty())
++                    .map(|s| url("LODESTONE_SHARDS", s))
++                    .collect::<Result<Vec<_>, _>>()?;
++                if shards.is_empty() {
++                    return Err("LODESTONE_SHARDS lists no shards".into());
++                }
++                Role::Router { shards }
++            }
++            other => return Err(format!("LODESTONE_ROLE={other:?}: use leader, follower or router")),
+         };
+         let fsync = match get("LODESTONE_FSYNC").unwrap_or("always") {
+             "always" => Fsync::Always,
+@@ -112,19 +126,26 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn follower_role() {
++    fn roles() {
+         let c = Config::from_vars(&vars(&[
+             ("LODESTONE_ROLE", "follower"),
+             ("LODESTONE_LEADER_URL", "http://leader:7700/"),
+         ]))
+         .unwrap();
+         assert_eq!(c.role, Role::Follower { leader: "http://leader:7700".into() });
++        let c = Config::from_vars(&vars(&[
++            ("LODESTONE_ROLE", "router"),
++            ("LODESTONE_SHARDS", "http://a, http://b,"),
++        ]))
++        .unwrap();
++        assert_eq!(c.role, Role::Router { shards: vec!["http://a".into(), "http://b".into()] });
+     }
+ 
+     #[test]
+     fn errors_name_the_variable() {
+         for (pairs, expected) in [
+             (vec![("LODESTONE_ROLE", "follower")], "LODESTONE_LEADER_URL"),
++            (vec![("LODESTONE_ROLE", "router"), ("LODESTONE_SHARDS", "a:1")], "http://"),
+             (vec![("LODESTONE_ROLE", "boss")], "LODESTONE_ROLE"),
+             (vec![("LODESTONE_FSYNC", "never")], "LODESTONE_FSYNC"),
+             (vec![("LODESTONE_LISTEN", "nowhere")], "LODESTONE_LISTEN"),
+diff --git a/crates/lodestone-server/src/lib.rs b/crates/lodestone-server/src/lib.rs
+index fef7233..8215337 100644
+--- a/crates/lodestone-server/src/lib.rs
++++ b/crates/lodestone-server/src/lib.rs
+@@ -1,6 +1,7 @@
+-//! Lodestone's HTTP server: REST API and replication to followers.
++//! Lodestone's HTTP server: REST API, replication to followers, and a sharding router.
+ 
+ pub mod api;
++pub mod cluster;
+ pub mod config;
+ pub mod error;
+ pub mod metrics;
+@@ -16,14 +17,20 @@ use lodestone_core::{Engine, EngineOptions, Fsync};
+ use crate::api::AppState;
+ use crate::config::{Config, Role};
+ 
+-/// A built application and its engine (to flush on shutdown).
++/// A built application and, for data nodes, its engine (to flush on shutdown).
+ pub struct App {
+     pub router: Router,
+-    pub engine: Arc<Engine>,
++    pub engine: Option<Arc<Engine>>,
+ }
+ 
+ /// Opens the data directory, starts background tasks and builds the routes for the configured role.
+ pub async fn build(cfg: &Config) -> Result<App, Box<dyn std::error::Error + Send + Sync>> {
++    if let Role::Router { shards } = &cfg.role {
++        tracing::info!(shards = shards.len(), "starting as a router");
++        let state = Arc::new(cluster::ClusterState::new(shards.clone(), cfg.api_key.clone()));
++        return Ok(App { router: cluster::router(state, cfg.max_body_bytes), engine: None });
++    }
++
+     let (dir, fsync) = (cfg.data_dir.clone(), cfg.fsync);
+     let engine =
+         Arc::new(tokio::task::spawn_blocking(move || Engine::open(&dir, EngineOptions { fsync })).await??);
+@@ -47,7 +54,7 @@ pub async fn build(cfg: &Config) -> Result<App, Box<dyn std::error::Error + Send
+         tracing::info!(%leader, "starting as a follower");
+         tokio::spawn(replication::Follower::new(state.clone(), leader).run(cfg.replication_interval));
+     }
+-    Ok(App { router: api::router(state, cfg.max_body_bytes), engine })
++    Ok(App { router: api::router(state, cfg.max_body_bytes), engine: Some(engine) })
+ }
+ 
+ async fn flush_periodically(engine: Arc<Engine>, every: Duration) {
+diff --git a/crates/lodestone-server/src/main.rs b/crates/lodestone-server/src/main.rs
+index e74cdae..a9f5333 100644
+--- a/crates/lodestone-server/src/main.rs
++++ b/crates/lodestone-server/src/main.rs
+@@ -64,9 +64,11 @@ async fn main() -> ExitCode {
+         tracing::error!(error = %e, "server failed");
+         return ExitCode::FAILURE;
+     }
+-    if let Err(e) = app.engine.sync_all() {
+-        tracing::error!(error = %e, "final fsync failed");
+-        return ExitCode::FAILURE;
++    if let Some(engine) = app.engine {
++        if let Err(e) = engine.sync_all() {
++            tracing::error!(error = %e, "final fsync failed");
++            return ExitCode::FAILURE;
++        }
+     }
+     ExitCode::SUCCESS
+ }
+diff --git a/crates/lodestone-server/tests/router.rs b/crates/lodestone-server/tests/router.rs
+new file mode 100644
+index 0000000..db6243d
+--- /dev/null
++++ b/crates/lodestone-server/tests/router.rs
+@@ -0,0 +1,78 @@
++mod common;
++
++use common::{Api, Node, ids, point};
++use reqwest::Method;
++use serde_json::{Value, json};
++
++fn l2(a: &[f64], b: &[f64]) -> f64 {
++    a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum()
++}
++
++fn vector(id: u64) -> Vec<f64> {
++    point(id, 4)["vector"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect()
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++async fn router_spreads_points_and_merges_results() {
++    let dir = tempfile::tempdir().unwrap();
++    let s1 = Node::start(dir.path(), "s1", &[]).await;
++    let mut s2 = Node::start(dir.path(), "s2", &[]).await;
++    let shards = format!("{},{}", s1.url, s2.url);
++    let router_node =
++        Node::start(dir.path(), "router", &[("LODESTONE_ROLE", "router"), ("LODESTONE_SHARDS", &shards)])
++            .await;
++    let router = Api::new(&router_node.url);
++
++    let (status, v) =
++        router.put("/v1/collections/c", json!({ "dim": 4, "metric": "l2", "text_field": "text" })).await;
++    assert_eq!(status, 201, "{v}");
++    let points: Vec<Value> = (0..400).map(|i| point(i, 4)).collect();
++    let v = router.ok(Method::PUT, "/v1/collections/c/points", Some(json!({ "points": points }))).await;
++    assert_eq!(v["upserted"], 400);
++
++    let info = router.get("/v1/collections/c").await.1;
++    assert_eq!(info["points"], 400);
++    let on_shard = |a: Value| a["points"].as_u64().unwrap();
++    let (n1, n2) = (
++        on_shard(Api::new(&s1.url).get("/v1/collections/c").await.1),
++        on_shard(Api::new(&s2.url).get("/v1/collections/c").await.1),
++    );
++    assert_eq!(n1 + n2, 400);
++    assert!(n1 > 150 && n2 > 150, "uneven spread: {n1} / {n2}");
++
++    // Merged exact search equals brute force over all points.
++    let q = vector(1234);
++    let mut expected: Vec<(f64, u64)> = (0..400).map(|i| (l2(&q, &vector(i)), i)).collect();
++    expected.sort_by(|a, b| a.0.total_cmp(&b.0));
++    let expected: Vec<u64> = expected.iter().take(10).map(|(_, i)| *i).collect();
++    let got = router.post("/v1/collections/c/search", json!({ "vector": q, "k": 10, "exact": true })).await.1;
++    assert_eq!(ids(&got), expected);
++    let approx = router.post("/v1/collections/c/search", json!({ "vector": q, "k": 10 })).await.1;
++    assert_eq!(ids(&approx), expected);
++
++    let text = router.post("/v1/collections/c/search/text", json!({ "query": "number 42", "k": 3 })).await.1;
++    assert_eq!(ids(&text)[0], 42);
++    let hybrid = router
++        .post(
++            "/v1/collections/c/search/hybrid",
++            json!({ "vector": vector(42), "query": "number 42", "k": 3, "with_payload": true }),
++        )
++        .await
++        .1;
++    assert_eq!(ids(&hybrid)[0], 42);
++    assert_eq!(hybrid["hits"][0]["payload"]["group"], 2);
++
++    assert_eq!(router.get("/v1/collections/c/points/123").await.1["id"], 123);
++    let del = router.post("/v1/collections/c/points/delete", json!({ "ids": [1, 2, 3, 9999] })).await.1;
++    assert_eq!(del["deleted"], 3);
++    assert_eq!(router.get("/v1/collections/c").await.1["points"], 397);
++    assert_eq!(router.get("/v1/collections").await.1["collections"][0]["points"], 397);
++
++    // A shard down: readiness fails and requests report which shard.
++    assert_eq!(router.get("/readyz").await.0, 200);
++    s2.kill();
++    let (status, v) = router.post("/v1/collections/c/search", json!({ "vector": q, "k": 3 })).await;
++    assert_eq!(status, 502, "{v}");
++    assert_eq!(v["error"]["code"], "shard_unavailable");
++    assert_eq!(router.get("/readyz").await.0, 503);
++}

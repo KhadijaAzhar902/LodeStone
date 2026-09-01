@@ -1,0 +1,254 @@
+Subject: [PATCH 0007/0040] Add keyword and hybrid search to collections
+
+Date: 12 September
+
+A collection can name a payload field as its text field; that field is indexed for keyword
+search. Hybrid search runs the vector and keyword searches with the same filter and fuses
+the two ranked lists with reciprocal rank fusion.
+
+---
+ crates/lodestone-core/src/collection.rs | 118 +++++++++++++++++++++++++++++++-
+ crates/lodestone-core/src/error.rs      |   2 +
+ crates/lodestone-core/src/lib.rs        |   5 +-
+ 3 files changed, 123 insertions(+), 2 deletions(-)
+
+diff --git a/crates/lodestone-core/src/collection.rs b/crates/lodestone-core/src/collection.rs
+index c7a4b56..c1829a9 100644
+--- a/crates/lodestone-core/src/collection.rs
++++ b/crates/lodestone-core/src/collection.rs
+@@ -10,6 +10,7 @@ use crate::distance::Metric;
+ use crate::error::{Error, Result};
+ use crate::filter::Filter;
+ use crate::hnsw::{Hnsw, HnswParams, Neighbor};
++use crate::text::{TextIndex, reciprocal_rank_fusion};
+ use crate::vectors::Vectors;
+ 
+ pub const MAX_DIM: usize = 4096;
+@@ -30,6 +31,9 @@ pub struct CollectionConfig {
+     pub metric: Metric,
+     #[serde(default)]
+     pub hnsw: HnswParams,
++    /// Payload field holding text for keyword and hybrid search.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub text_field: Option<String>,
+ }
+ 
+ impl CollectionConfig {
+@@ -38,6 +42,9 @@ impl CollectionConfig {
+             return Err(Error::Invalid(format!("dim must be between 1 and {MAX_DIM}, got {}", self.dim)));
+         }
+         self.hnsw.validate().map_err(Error::Invalid)?;
++        if self.text_field.as_deref().is_some_and(str::is_empty) {
++            return Err(Error::Invalid("text_field must not be empty".into()));
++        }
+         Ok(())
+     }
+ }
+@@ -71,6 +78,33 @@ pub struct SearchRequest {
+     pub with_vector: bool,
+ }
+ 
++#[derive(Debug, Clone, Default, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub struct TextSearchRequest {
++    pub query: String,
++    #[serde(default = "default_k")]
++    pub k: usize,
++    #[serde(default)]
++    pub filter: Option<Filter>,
++    #[serde(default)]
++    pub with_payload: bool,
++}
++
++#[derive(Debug, Clone, Default, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub struct HybridSearchRequest {
++    pub vector: Vec<f32>,
++    pub query: String,
++    #[serde(default = "default_k")]
++    pub k: usize,
++    #[serde(default)]
++    pub ef: Option<usize>,
++    #[serde(default)]
++    pub filter: Option<Filter>,
++    #[serde(default)]
++    pub with_payload: bool,
++}
++
+ fn default_k() -> usize {
+     10
+ }
+@@ -90,6 +124,7 @@ pub struct CollectionInfo {
+     pub points: usize,
+     /// Old versions of updated or deleted points still held until the next optimize.
+     pub deleted: usize,
++    pub text_documents: usize,
+     pub config: CollectionConfig,
+ }
+ 
+@@ -102,6 +137,7 @@ pub struct Collection {
+     payloads: Vec<Option<Payload>>,
+     deleted: BitSet,
+     index: Hnsw,
++    text: Option<TextIndex>,
+ }
+ 
+ fn check_k(k: usize) -> Result<()> {
+@@ -121,6 +157,7 @@ impl Collection {
+             payloads: Vec::new(),
+             deleted: BitSet::new(),
+             index: Hnsw::new(config.hnsw, config.metric),
++            text: config.text_field.as_ref().map(|_| TextIndex::new()),
+             config,
+         }
+     }
+@@ -141,6 +178,7 @@ impl Collection {
+         CollectionInfo {
+             points: self.offsets.len(),
+             deleted: self.deleted.len(),
++            text_documents: self.text.as_ref().map_or(0, TextIndex::docs),
+             config: self.config.clone(),
+         }
+     }
+@@ -178,6 +216,9 @@ impl Collection {
+     fn remove_offset(&mut self, offset: u32) {
+         self.deleted.insert(offset);
+         self.payloads[offset as usize] = None;
++        if let Some(t) = &mut self.text {
++            t.remove(offset);
++        }
+     }
+ 
+     /// Inserts or replaces points. Call [`Collection::check`] first; this assumes valid input.
+@@ -196,6 +237,11 @@ impl Collection {
+             self.payloads.push(p.payload.clone());
+             self.offsets.insert(p.id, offset);
+             self.index.insert(&self.vectors, offset);
++            if let (Some(t), Some(field)) = (&mut self.text, &self.config.text_field) {
++                if let Some(Value::String(s)) = p.payload.as_ref().and_then(|p| p.get(field)) {
++                    t.add(offset, s);
++                }
++            }
+         }
+     }
+ 
+@@ -316,6 +362,36 @@ impl Collection {
+             .map(|n| self.hit(n, metric.score(n.distance), req.with_payload, req.with_vector))
+             .collect())
+     }
++
++    fn text_hits(&self, query: &str, k: usize, filter: Option<&Filter>) -> Result<Vec<Neighbor>> {
++        let text = self.text.as_ref().ok_or(Error::NoTextIndex)?;
++        Ok(text.search(query, k, &|o| self.matches(o, filter)))
++    }
++
++    pub fn text_search(&self, req: &TextSearchRequest) -> Result<Vec<Hit>> {
++        check_k(req.k)?;
++        Ok(self
++            .text_hits(&req.query, req.k, req.filter.as_ref())?
++            .into_iter()
++            .map(|n| self.hit(n, -n.distance, req.with_payload, false))
++            .collect())
++    }
++
++    /// Vector and keyword results combined with reciprocal rank fusion.
++    pub fn hybrid_search(&self, req: &HybridSearchRequest) -> Result<Vec<Hit>> {
++        check_k(req.k)?;
++        let depth = (req.k * 4).max(40);
++        let q = self.prepare_query(&req.vector)?;
++        let ef = req.ef.unwrap_or(DEFAULT_EF).clamp(depth, 4096);
++        let by_vector: Vec<u32> =
++            self.nearest(&q, depth, ef, req.filter.as_ref(), false).iter().map(|n| n.id).collect();
++        let by_text: Vec<u32> =
++            self.text_hits(&req.query, depth, req.filter.as_ref())?.iter().map(|n| n.id).collect();
++        Ok(reciprocal_rank_fusion(&[&by_vector, &by_text], req.k)
++            .into_iter()
++            .map(|(o, score)| self.hit(Neighbor { distance: 0.0, id: o }, score, req.with_payload, false))
++            .collect())
++    }
+ }
+ 
+ #[cfg(test)]
+@@ -324,7 +400,12 @@ mod tests {
+     use serde_json::json;
+ 
+     pub(crate) fn config(dim: usize, metric: Metric) -> CollectionConfig {
+-        CollectionConfig { dim, metric, hnsw: HnswParams { m: 12, ef_construction: 80 } }
++        CollectionConfig {
++            dim,
++            metric,
++            hnsw: HnswParams { m: 12, ef_construction: 80 },
++            text_field: Some("text".into()),
++        }
+     }
+ 
+     fn point(id: u64, vector: Vec<f32>, payload: Value) -> Point {
+@@ -432,4 +513,39 @@ mod tests {
+         let big = json!({"blob": "x".repeat(MAX_PAYLOAD_BYTES)});
+         assert!(c.check(&[point(3, vec![1.0, 0.0], big)]).is_err());
+     }
++
++    #[test]
++    fn text_and_hybrid_search() {
++        let mut c = Collection::new(config(2, Metric::L2));
++        let docs = [
++            (1, [0.0, 0.0], "rust storage engine"),
++            (2, [10.0, 0.0], "rust web framework"),
++            (3, [0.1, 0.0], "gardening tips"),
++        ];
++        let points: Vec<Point> =
++            docs.iter().map(|(id, v, t)| point(*id, v.to_vec(), json!({ "text": t }))).collect();
++        c.apply_upsert(&points);
++        let t =
++            c.text_search(&TextSearchRequest { query: "rust".into(), k: 5, ..Default::default() }).unwrap();
++        assert_eq!(t.len(), 2);
++        assert!(t[0].score > 0.0);
++        let h = c
++            .hybrid_search(&HybridSearchRequest {
++                vector: vec![0.0, 0.0],
++                query: "rust".into(),
++                k: 3,
++                ..Default::default()
++            })
++            .unwrap();
++        assert_eq!(h[0].id, 1, "first in both lists");
++        c.apply_delete(&[1]);
++        let t =
++            c.text_search(&TextSearchRequest { query: "rust".into(), k: 5, ..Default::default() }).unwrap();
++        assert_eq!(t.iter().map(|h| h.id).collect::<Vec<_>>(), [2]);
++        let mut plain = config(2, Metric::L2);
++        plain.text_field = None;
++        let plain = Collection::new(plain);
++        let r = TextSearchRequest { query: "x".into(), k: 1, ..Default::default() };
++        assert!(matches!(plain.text_search(&r), Err(Error::NoTextIndex)));
++    }
+ }
+diff --git a/crates/lodestone-core/src/error.rs b/crates/lodestone-core/src/error.rs
+index 7b6b240..b611d97 100644
+--- a/crates/lodestone-core/src/error.rs
++++ b/crates/lodestone-core/src/error.rs
+@@ -11,6 +11,8 @@ pub enum Error {
+     Filter(String),
+     #[error("invalid request: {0}")]
+     Invalid(String),
++    #[error("the collection has no text field configured, so it has no keyword index")]
++    NoTextIndex,
+     #[error(transparent)]
+     Json(#[from] serde_json::Error),
+ }
+diff --git a/crates/lodestone-core/src/lib.rs b/crates/lodestone-core/src/lib.rs
+index 9af30e0..0be94e4 100644
+--- a/crates/lodestone-core/src/lib.rs
++++ b/crates/lodestone-core/src/lib.rs
+@@ -10,7 +10,10 @@ pub mod hnsw;
+ pub mod text;
+ pub mod vectors;
+ 
+-pub use collection::{Collection, CollectionConfig, CollectionInfo, Hit, Payload, Point, SearchRequest};
++pub use collection::{
++    Collection, CollectionConfig, CollectionInfo, Hit, HybridSearchRequest, Payload, Point, SearchRequest,
++    TextSearchRequest,
++};
+ pub use distance::Metric;
+ pub use error::{Error, Result};
+ pub use filter::Filter;

@@ -1,0 +1,156 @@
+Subject: [PATCH 0017/0040] Add periodic fsync and automatic snapshots
+
+Date: 8 October
+
+LODESTONE_FSYNC=periodic acknowledges writes once they are in the operating system's page
+cache and fsyncs every LODESTONE_FSYNC_INTERVAL_MS: a crash of the process loses nothing, a
+power cut loses at most that interval. A collection is snapshotted once its log passes
+LODESTONE_SNAPSHOT_WAL_MB, which bounds restart time.
+
+---
+ crates/lodestone-server/src/config.rs | 25 +++++++++++++++++++
+ crates/lodestone-server/src/lib.rs    | 45 +++++++++++++++++++++++++++++++----
+ 2 files changed, 66 insertions(+), 4 deletions(-)
+
+diff --git a/crates/lodestone-server/src/config.rs b/crates/lodestone-server/src/config.rs
+index fc3392a..7a48d37 100644
+--- a/crates/lodestone-server/src/config.rs
++++ b/crates/lodestone-server/src/config.rs
+@@ -3,11 +3,17 @@
+ use std::collections::HashMap;
+ use std::net::SocketAddr;
+ use std::path::PathBuf;
++use std::time::Duration;
++
++use lodestone_core::Fsync;
+ 
+ #[derive(Debug, Clone)]
+ pub struct Config {
+     pub listen: SocketAddr,
+     pub data_dir: PathBuf,
++    pub fsync: Fsync,
++    pub fsync_interval: Duration,
++    pub snapshot_wal_bytes: u64,
+     pub api_key: Option<String>,
+     pub max_body_bytes: usize,
+     pub log_json: bool,
+@@ -27,14 +33,29 @@ impl Config {
+ 
+     pub fn from_vars(vars: &HashMap<String, String>) -> Result<Self, String> {
+         let get = |k: &str| vars.get(k).map(|v| v.trim()).filter(|v| !v.is_empty());
++        let fsync = match get("LODESTONE_FSYNC").unwrap_or("always") {
++            "always" => Fsync::Always,
++            "periodic" => Fsync::Periodic,
++            other => return Err(format!("LODESTONE_FSYNC={other:?}: use always or periodic")),
++        };
+         let log_json = match get("LODESTONE_LOG_FORMAT").unwrap_or("text") {
+             "text" => false,
+             "json" => true,
+             other => return Err(format!("LODESTONE_LOG_FORMAT={other:?}: use text or json")),
+         };
++        let interval = |key: &str, default_ms: u64| -> Result<Duration, String> {
++            let ms: u64 = parse(vars, key, default_ms)?;
++            if ms == 0 {
++                return Err(format!("{key} must be more than 0"));
++            }
++            Ok(Duration::from_millis(ms))
++        };
+         Ok(Self {
+             listen: parse(vars, "LODESTONE_LISTEN", SocketAddr::from(([0, 0, 0, 0], 7700)))?,
+             data_dir: PathBuf::from(get("LODESTONE_DATA_DIR").unwrap_or("./data")),
++            fsync,
++            fsync_interval: interval("LODESTONE_FSYNC_INTERVAL_MS", 200)?,
++            snapshot_wal_bytes: parse::<u64>(vars, "LODESTONE_SNAPSHOT_WAL_MB", 64)?.max(1) << 20,
+             api_key: get("LODESTONE_API_KEY").map(str::to_string),
+             max_body_bytes: parse::<usize>(vars, "LODESTONE_MAX_BODY_MB", 64)?.max(1) << 20,
+             log_json,
+@@ -54,14 +75,18 @@ mod tests {
+     fn defaults() {
+         let c = Config::from_vars(&vars(&[])).unwrap();
+         assert_eq!(c.listen.port(), 7700);
++        assert_eq!(c.fsync, Fsync::Always);
++        assert_eq!(c.snapshot_wal_bytes, 64 << 20);
+         assert!(c.api_key.is_none());
+     }
+ 
+     #[test]
+     fn errors_name_the_variable() {
+         for (pairs, expected) in [
++            (vec![("LODESTONE_FSYNC", "never")], "LODESTONE_FSYNC"),
+             (vec![("LODESTONE_LISTEN", "nowhere")], "LODESTONE_LISTEN"),
+             (vec![("LODESTONE_LOG_FORMAT", "xml")], "LODESTONE_LOG_FORMAT"),
++            (vec![("LODESTONE_FSYNC_INTERVAL_MS", "0")], "more than 0"),
+         ] {
+             let e = Config::from_vars(&vars(&pairs)).unwrap_err();
+             assert!(e.contains(expected), "{e}");
+diff --git a/crates/lodestone-server/src/lib.rs b/crates/lodestone-server/src/lib.rs
+index d1e7c79..7ed761f 100644
+--- a/crates/lodestone-server/src/lib.rs
++++ b/crates/lodestone-server/src/lib.rs
+@@ -6,9 +6,10 @@ pub mod error;
+ pub mod metrics;
+ 
+ use std::sync::Arc;
++use std::time::Duration;
+ 
+ use axum::Router;
+-use lodestone_core::{Engine, EngineOptions};
++use lodestone_core::{Engine, EngineOptions, Fsync};
+ 
+ use crate::api::AppState;
+ use crate::config::Config;
+@@ -19,15 +20,51 @@ pub struct App {
+     pub engine: Arc<Engine>,
+ }
+ 
+-/// Opens the data directory and builds the routes.
++/// Opens the data directory, starts background tasks and builds the routes.
+ pub async fn build(cfg: &Config) -> Result<App, Box<dyn std::error::Error + Send + Sync>> {
+-    let dir = cfg.data_dir.clone();
++    let (dir, fsync) = (cfg.data_dir.clone(), cfg.fsync);
+     let engine =
+-        Arc::new(tokio::task::spawn_blocking(move || Engine::open(&dir, EngineOptions::default())).await??);
++        Arc::new(tokio::task::spawn_blocking(move || Engine::open(&dir, EngineOptions { fsync })).await??);
+     let state = Arc::new(AppState {
+         engine: engine.clone(),
+         metrics: Default::default(),
+         api_key: cfg.api_key.clone(),
+     });
++
++    if fsync == Fsync::Periodic {
++        tokio::spawn(flush_periodically(engine.clone(), cfg.fsync_interval));
++    }
++    tokio::spawn(snapshot_when_large(engine.clone(), cfg.snapshot_wal_bytes));
+     Ok(App { router: api::router(state, cfg.max_body_bytes), engine })
+ }
++
++async fn flush_periodically(engine: Arc<Engine>, every: Duration) {
++    let mut tick = tokio::time::interval(every);
++    loop {
++        tick.tick().await;
++        let e = engine.clone();
++        match tokio::task::spawn_blocking(move || e.sync_all()).await {
++            Ok(Ok(())) => {}
++            Ok(Err(err)) => tracing::error!(error = %err, "fsync of the write-ahead log failed"),
++            Err(err) => tracing::error!(error = %err, "fsync task panicked"),
++        }
++    }
++}
++
++/// Snapshots a collection once its log passes `limit` bytes, which bounds restart time.
++async fn snapshot_when_large(engine: Arc<Engine>, limit: u64) {
++    let mut tick = tokio::time::interval(Duration::from_secs(5));
++    loop {
++        tick.tick().await;
++        for c in engine.list() {
++            if c.wal_bytes() < limit {
++                continue;
++            }
++            match tokio::task::spawn_blocking(move || c.snapshot()).await {
++                Ok(Ok(_)) => {}
++                Ok(Err(err)) => tracing::error!(error = %err, "automatic snapshot failed"),
++                Err(err) => tracing::error!(error = %err, "snapshot task panicked"),
++            }
++        }
++    }
++}

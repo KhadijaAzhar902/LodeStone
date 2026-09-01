@@ -1,0 +1,191 @@
+Subject: [PATCH 0029/0040] Add an asyncio client
+
+Date: 6 November
+
+AsyncLodestone mirrors the synchronous client on httpx.AsyncClient, reusing its request
+building and response parsing.
+
+---
+ clients/python/README.md                        |  2 +-
+ clients/python/pyproject.toml                   |  6 +-
+ clients/python/src/lodestone_client/__init__.py |  4 +-
+ clients/python/src/lodestone_client/client.py   | 86 ++++++++++++++++++++++++-
+ clients/python/tests/test_client.py             | 15 ++++-
+ 5 files changed, 107 insertions(+), 6 deletions(-)
+
+diff --git a/clients/python/README.md b/clients/python/README.md
+index c497898..a03bc7d 100644
+--- a/clients/python/README.md
++++ b/clients/python/README.md
+@@ -1,6 +1,6 @@
+ # lodestone-client
+ 
+-Python client for [Lodestone](../../README.md).
++Python client for [Lodestone](../../README.md), synchronous and asyncio.
+ 
+ ```python
+ from lodestone_client import Lodestone, Point
+diff --git a/clients/python/pyproject.toml b/clients/python/pyproject.toml
+index d32c4fb..ee1aed4 100644
+--- a/clients/python/pyproject.toml
++++ b/clients/python/pyproject.toml
+@@ -12,7 +12,7 @@ requires-python = ">=3.10"
+ dependencies = ["httpx>=0.27"]
+ 
+ [project.optional-dependencies]
+-dev = ["pytest>=8", "ruff>=0.8", "mypy>=1.13"]
++dev = ["pytest>=8", "pytest-asyncio>=0.24", "ruff>=0.8", "mypy>=1.13"]
+ 
+ [tool.ruff]
+ line-length = 110
+@@ -24,3 +24,7 @@ select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+ [tool.mypy]
+ strict = true
+ files = ["src", "tests"]
++
++[tool.pytest.ini_options]
++asyncio_mode = "auto"
++asyncio_default_fixture_loop_scope = "function"
+diff --git a/clients/python/src/lodestone_client/__init__.py b/clients/python/src/lodestone_client/__init__.py
+index 7a71dde..eac9f78 100644
+--- a/clients/python/src/lodestone_client/__init__.py
++++ b/clients/python/src/lodestone_client/__init__.py
+@@ -1,8 +1,8 @@
+ """Python client for the Lodestone vector search engine."""
+ 
+ from lodestone_client import filters
+-from lodestone_client.client import Lodestone
++from lodestone_client.client import AsyncLodestone, Lodestone
+ from lodestone_client.types import CollectionInfo, Hit, LodestoneError, Point
+ 
+-__all__ = ["CollectionInfo", "Hit", "Lodestone", "LodestoneError", "Point", "filters"]
++__all__ = ["AsyncLodestone", "CollectionInfo", "Hit", "Lodestone", "LodestoneError", "Point", "filters"]
+ __version__ = "0.1.0.dev0"
+diff --git a/clients/python/src/lodestone_client/client.py b/clients/python/src/lodestone_client/client.py
+index dd63815..39a9eaa 100644
+--- a/clients/python/src/lodestone_client/client.py
++++ b/clients/python/src/lodestone_client/client.py
+@@ -1,4 +1,4 @@
+-"""Client for the Lodestone REST API."""
++"""Synchronous and asynchronous clients. Both share request building and response parsing."""
+ 
+ from __future__ import annotations
+ 
+@@ -199,3 +199,87 @@ class Lodestone:
+ 
+     def optimize(self, name: str) -> None:
+         self._call("POST", f"/v1/collections/{name}/optimize", {})
++
++
++class AsyncLodestone:
++    """The same API as :class:`Lodestone`, for asyncio."""
++
++    def __init__(
++        self,
++        url: str = "http://localhost:7700",
++        *,
++        api_key: str | None = None,
++        timeout: float = 30.0,
++        transport: httpx.AsyncBaseTransport | None = None,
++    ) -> None:
++        self._http = httpx.AsyncClient(
++            base_url=url.rstrip("/"), headers=_headers(api_key), timeout=timeout, transport=transport
++        )
++
++    async def aclose(self) -> None:
++        await self._http.aclose()
++
++    async def __aenter__(self) -> AsyncLodestone:
++        return self
++
++    async def __aexit__(self, *exc: object) -> None:
++        await self.aclose()
++
++    async def _call(self, method: str, path: str, body: JSON | None = None) -> Any:
++        return _check(await self._http.request(method, path, json=body))
++
++    async def create_collection(
++        self,
++        name: str,
++        *,
++        dim: int,
++        metric: str = "cosine",
++        text_field: str | None = None,
++        m: int | None = None,
++        ef_construction: int | None = None,
++    ) -> None:
++        body = _collection_body(dim, metric, text_field, m, ef_construction)
++        await self._call("PUT", f"/v1/collections/{name}", body)
++
++    async def collection(self, name: str) -> CollectionInfo:
++        return CollectionInfo.from_json(await self._call("GET", f"/v1/collections/{name}"))
++
++    async def drop_collection(self, name: str) -> None:
++        await self._call("DELETE", f"/v1/collections/{name}")
++
++    async def upsert(self, name: str, points: Iterable[PointLike], *, batch_size: int = 1000) -> int:
++        total = 0
++        for batch in _batches(points, batch_size):
++            resp = await self._call("PUT", f"/v1/collections/{name}/points", {"points": batch})
++            total += resp["upserted"]
++        return total
++
++    async def delete(self, name: str, ids: Iterable[int]) -> int:
++        resp = await self._call("POST", f"/v1/collections/{name}/points/delete", {"ids": list(ids)})
++        return int(resp["deleted"])
++
++    async def search(
++        self,
++        name: str,
++        vector: Sequence[float],
++        *,
++        k: int = 10,
++        filter: JSON | None = None,
++        ef: int | None = None,
++        with_payload: bool = True,
++    ) -> list[Hit]:
++        body = _search_body(vector, None, k, filter, ef, with_payload)
++        return _hits(await self._call("POST", f"/v1/collections/{name}/search", body))
++
++    async def hybrid_search(
++        self,
++        name: str,
++        vector: Sequence[float],
++        query: str,
++        *,
++        k: int = 10,
++        filter: JSON | None = None,
++        with_payload: bool = True,
++    ) -> list[Hit]:
++        body = _search_body(vector, query, k, filter, None, with_payload)
++        return _hits(await self._call("POST", f"/v1/collections/{name}/search/hybrid", body))
+diff --git a/clients/python/tests/test_client.py b/clients/python/tests/test_client.py
+index 56fb5cd..fcb9ecf 100644
+--- a/clients/python/tests/test_client.py
++++ b/clients/python/tests/test_client.py
+@@ -8,7 +8,7 @@ from typing import Any
+ import httpx
+ import pytest
+ 
+-from lodestone_client import Lodestone, LodestoneError, Point
++from lodestone_client import AsyncLodestone, Lodestone, LodestoneError, Point
+ from lodestone_client import filters as f
+ 
+ 
+@@ -123,3 +123,16 @@ def test_filter_helpers() -> None:
+     assert f.where(should=[f.match("a", 1)]) == {"should": [{"key": "a", "match": 1}]}
+     with pytest.raises(ValueError):
+         f.range("year")
++
++
++async def test_async_client() -> None:
++    rec = Recorder(
++        {
++            ("PUT", "/v1/collections/docs/points"): {"upserted": 1},
++            ("POST", "/v1/collections/docs/search"): {"hits": [{"id": 1, "score": 1.0}]},
++        }
++    )
++    async with AsyncLodestone("http://test", transport=httpx.MockTransport(rec)) as db:
++        assert await db.upsert("docs", [Point(1, [1.0])]) == 1
++        hits = await db.search("docs", [1.0], k=1)
++    assert hits[0].id == 1

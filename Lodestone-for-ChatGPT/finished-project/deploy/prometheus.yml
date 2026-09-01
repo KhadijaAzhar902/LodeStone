@@ -1,0 +1,12 @@
+global:
+  scrape_interval: 5s
+
+scrape_configs:
+  - job_name: lodestone
+    static_configs:
+      - targets: ["leader:7700", "follower:7700"]
+        labels:
+          cluster: replicated
+      - targets: ["shard1:7700", "shard2:7700", "router:7700"]
+        labels:
+          cluster: sharded

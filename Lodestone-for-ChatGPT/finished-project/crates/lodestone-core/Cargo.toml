@@ -1,0 +1,21 @@
+[package]
+name = "lodestone-core"
+description = "Storage and search engine of Lodestone: HNSW index, filters, BM25, write-ahead log and snapshots"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+crc32fast.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

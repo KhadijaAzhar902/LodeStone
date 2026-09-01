@@ -1,0 +1,273 @@
+Subject: [PATCH 0008/0040] Add checksummed binary encoding helpers
+
+Date: 16 September
+
+Little-endian readers and writers that keep a running CRC32, with length limits on
+everything read so a corrupt file cannot ask for huge allocations.
+
+---
+ Cargo.lock                         |  16 ++++
+ Cargo.toml                         |   1 +
+ crates/lodestone-core/Cargo.toml   |   1 +
+ crates/lodestone-core/src/codec.rs | 182 +++++++++++++++++++++++++++++++++++++
+ crates/lodestone-core/src/lib.rs   |   1 +
+ 5 files changed, 201 insertions(+)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 701da9b..2a7c2d0 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2,6 +2,21 @@
+ # It is not intended for manual editing.
+ version = 4
+ 
++[[package]]
++name = "cfg-if"
++version = "1.0.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
++
++[[package]]
++name = "crc32fast"
++version = "1.5.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
++dependencies = [
++ "cfg-if",
++]
++
+ [[package]]
+ name = "itoa"
+ version = "1.0.19"
+@@ -12,6 +27,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
+ name = "lodestone-core"
+ version = "0.1.0-dev"
+ dependencies = [
++ "crc32fast",
+  "serde",
+  "serde_json",
+  "thiserror",
+diff --git a/Cargo.toml b/Cargo.toml
+index ba649b2..b7eea67 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -13,6 +13,7 @@ repository = "https://github.com/YOUR-NAME/lodestone"
+ serde = { version = "1", features = ["derive"] }
+ serde_json = "1"
+ thiserror = "2"
++crc32fast = "1"
+ 
+ [workspace.lints.rust]
+ unsafe_code = "forbid"
+diff --git a/crates/lodestone-core/Cargo.toml b/crates/lodestone-core/Cargo.toml
+index 282a51c..75d8366 100644
+--- a/crates/lodestone-core/Cargo.toml
++++ b/crates/lodestone-core/Cargo.toml
+@@ -11,6 +11,7 @@ repository.workspace = true
+ serde.workspace = true
+ serde_json.workspace = true
+ thiserror.workspace = true
++crc32fast.workspace = true
+ 
+ [lints]
+ workspace = true
+diff --git a/crates/lodestone-core/src/codec.rs b/crates/lodestone-core/src/codec.rs
+new file mode 100644
+index 0000000..3de581c
+--- /dev/null
++++ b/crates/lodestone-core/src/codec.rs
+@@ -0,0 +1,182 @@
++//! Little-endian binary encoding for the write-ahead log and snapshots.
++
++use std::io::{self, Read, Write};
++
++/// A writer that keeps a CRC32 of everything written through it.
++pub struct CrcWriter<W: Write> {
++    inner: W,
++    hasher: crc32fast::Hasher,
++}
++
++impl<W: Write> CrcWriter<W> {
++    pub fn new(inner: W) -> Self {
++        Self { inner, hasher: crc32fast::Hasher::new() }
++    }
++
++    /// Writes the checksum of everything so far (not itself checksummed) and returns the inner writer.
++    pub fn finish(mut self) -> io::Result<W> {
++        let crc = self.hasher.clone().finalize();
++        self.inner.write_all(&crc.to_le_bytes())?;
++        Ok(self.inner)
++    }
++}
++
++impl<W: Write> Write for CrcWriter<W> {
++    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
++        let n = self.inner.write(buf)?;
++        self.hasher.update(&buf[..n]);
++        Ok(n)
++    }
++
++    fn flush(&mut self) -> io::Result<()> {
++        self.inner.flush()
++    }
++}
++
++/// A reader that keeps a CRC32 of everything read through it.
++pub struct CrcReader<R: Read> {
++    inner: R,
++    hasher: crc32fast::Hasher,
++}
++
++impl<R: Read> CrcReader<R> {
++    pub fn new(inner: R) -> Self {
++        Self { inner, hasher: crc32fast::Hasher::new() }
++    }
++
++    /// Reads the trailing checksum and compares it with what was read.
++    pub fn verify(mut self) -> io::Result<bool> {
++        let expected = self.hasher.clone().finalize();
++        let mut buf = [0u8; 4];
++        self.inner.read_exact(&mut buf)?;
++        Ok(u32::from_le_bytes(buf) == expected)
++    }
++}
++
++impl<R: Read> Read for CrcReader<R> {
++    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
++        let n = self.inner.read(buf)?;
++        self.hasher.update(&buf[..n]);
++        Ok(n)
++    }
++}
++
++pub fn put_u8(w: &mut impl Write, v: u8) -> io::Result<()> {
++    w.write_all(&[v])
++}
++
++pub fn put_u32(w: &mut impl Write, v: u32) -> io::Result<()> {
++    w.write_all(&v.to_le_bytes())
++}
++
++pub fn put_u64(w: &mut impl Write, v: u64) -> io::Result<()> {
++    w.write_all(&v.to_le_bytes())
++}
++
++pub fn put_f32s(w: &mut impl Write, v: &[f32]) -> io::Result<()> {
++    // Written in chunks so a large vector store does not need a second copy in memory.
++    let mut buf = Vec::with_capacity(4096);
++    for chunk in v.chunks(1024) {
++        buf.clear();
++        for x in chunk {
++            buf.extend_from_slice(&x.to_le_bytes());
++        }
++        w.write_all(&buf)?;
++    }
++    Ok(())
++}
++
++pub fn put_bytes(w: &mut impl Write, v: &[u8]) -> io::Result<()> {
++    put_u32(w, len_u32(v.len())?)?;
++    w.write_all(v)
++}
++
++pub fn len_u32(n: usize) -> io::Result<u32> {
++    u32::try_from(n)
++        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "length does not fit in 32 bits"))
++}
++
++pub fn get_u8(r: &mut impl Read) -> io::Result<u8> {
++    let mut b = [0u8; 1];
++    r.read_exact(&mut b)?;
++    Ok(b[0])
++}
++
++pub fn get_u32(r: &mut impl Read) -> io::Result<u32> {
++    let mut b = [0u8; 4];
++    r.read_exact(&mut b)?;
++    Ok(u32::from_le_bytes(b))
++}
++
++pub fn get_u64(r: &mut impl Read) -> io::Result<u64> {
++    let mut b = [0u8; 8];
++    r.read_exact(&mut b)?;
++    Ok(u64::from_le_bytes(b))
++}
++
++pub fn get_f32s(r: &mut impl Read, n: usize, out: &mut Vec<f32>) -> io::Result<()> {
++    out.reserve(n);
++    let mut buf = vec![0u8; 4096];
++    let mut left = n;
++    while left > 0 {
++        let take = left.min(1024);
++        r.read_exact(&mut buf[..take * 4])?;
++        out.extend(buf[..take * 4].chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])));
++        left -= take;
++    }
++    Ok(())
++}
++
++/// Reads a length-prefixed byte string, refusing lengths above `limit` (corrupt input).
++pub fn get_bytes(r: &mut impl Read, limit: usize) -> io::Result<Vec<u8>> {
++    let n = get_u32(r)? as usize;
++    if n > limit {
++        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("length {n} is larger than {limit}")));
++    }
++    let mut v = vec![0u8; n];
++    r.read_exact(&mut v)?;
++    Ok(v)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn round_trip_with_checksum() {
++        let mut w = CrcWriter::new(Vec::new());
++        put_u8(&mut w, 7).unwrap();
++        put_u64(&mut w, u64::MAX - 1).unwrap();
++        let floats: Vec<f32> = (0..3000).map(|i| i as f32 / 7.0).collect();
++        put_f32s(&mut w, &floats).unwrap();
++        put_bytes(&mut w, b"hello").unwrap();
++        let bytes = w.finish().unwrap();
++
++        let mut r = CrcReader::new(bytes.as_slice());
++        assert_eq!(get_u8(&mut r).unwrap(), 7);
++        assert_eq!(get_u64(&mut r).unwrap(), u64::MAX - 1);
++        let mut back = Vec::new();
++        get_f32s(&mut r, floats.len(), &mut back).unwrap();
++        assert_eq!(back, floats);
++        assert_eq!(get_bytes(&mut r, 100).unwrap(), b"hello");
++        assert!(r.verify().unwrap());
++    }
++
++    #[test]
++    fn detects_a_flipped_bit() {
++        let mut w = CrcWriter::new(Vec::new());
++        put_u64(&mut w, 42).unwrap();
++        let mut bytes = w.finish().unwrap();
++        bytes[3] ^= 0x10;
++        let mut r = CrcReader::new(bytes.as_slice());
++        get_u64(&mut r).unwrap();
++        assert!(!r.verify().unwrap());
++    }
++
++    #[test]
++    fn refuses_oversized_lengths() {
++        let mut buf = Vec::new();
++        put_u32(&mut buf, 1_000_000).unwrap();
++        assert!(get_bytes(&mut buf.as_slice(), 1000).is_err());
++    }
++}
+diff --git a/crates/lodestone-core/src/lib.rs b/crates/lodestone-core/src/lib.rs
+index 0be94e4..37b2e2d 100644
+--- a/crates/lodestone-core/src/lib.rs
++++ b/crates/lodestone-core/src/lib.rs
+@@ -2,6 +2,7 @@
+ //! and durability through a write-ahead log and snapshots.
+ 
+ pub mod bitset;
++pub mod codec;
+ pub mod collection;
+ pub mod distance;
+ pub mod error;
